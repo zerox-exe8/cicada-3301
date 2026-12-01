@@ -141,8 +141,8 @@ UNWANTED_VERSION_KEYWORDS = [
     "originally performed", "originally by", "backing track", "backing",
     "amateur", "re-recorded", "tribute to", "bgm", "theme music",
     "rework", "re-work", "private school", "remake", "rendition", "adaptation",
-    "sound tower", "cover version", "different version", "different", "another version",
-    "arz kiya", "spoof", "mimicry", "short version", "reaction", "version",
+    "sound tower", "cover version", "different version", "another version",
+    "arz kiya", "spoof", "mimicry", "short version", "reaction",
 ]
 
 # Recognized official music record labels and entertainment companies
@@ -168,6 +168,7 @@ def score_candidate(
     views: int = 0,
     duration: int = 0,
     rank: int = 0,
+    is_music_catalog: bool = False,
 ) -> float:
     """
     Score candidate song match to prioritize the original official version.
@@ -240,13 +241,24 @@ def score_candidate(
     is_contained_title = bool(clean_no_punct and (clean_no_punct in q_clean or q_clean.startswith(clean_no_punct)))
     is_segment_contain = any((seg in q_clean or q_clean in seg) for seg in title_segments)
 
+    # On curated music catalogs (e.g. YouTube Music), users often append movie/album names
+    # (like "chaleya jawan") that don't appear in the clean track title/artist metadata.
+    is_catalog_prefix_match = (
+        is_music_catalog
+        and bool(title_matched_tokens)
+        and bool(clean_no_punct)
+        and q_clean.startswith(clean_no_punct)
+        and rank <= 1
+    )
+
     if (is_exact_title or is_exact_segment) and not has_unwanted_bracket:
         score += 55.0
     elif (is_fuzzy_segment or is_primary_segment) and not has_unwanted_bracket:
         score += 45.0
     elif (is_contained_title or is_segment_contain) and not has_unwanted_bracket:
-        # Only award title-containment bonus if the candidate author also matches query OR there are no missing substantive tokens
-        if not missing_substantive or bool(author_matched_tokens):
+        # Only award title-containment bonus if the candidate author also matches query, there are no missing tokens,
+        # or it's a curated catalog prefix match (e.g. "Chaleya" for "chaleya jawan").
+        if not missing_substantive or bool(author_matched_tokens) or is_catalog_prefix_match:
             score += 35.0
         else:
             # Candidate title was just an isolated substring (e.g. artist name) and author didn't match
@@ -257,6 +269,8 @@ def score_candidate(
         title_coverage = len(title_matched_tokens) / max(1, len(substantive_q_tokens))
         if title_coverage >= 0.70:
             score -= 25.0 * len(missing_substantive)
+        elif is_catalog_prefix_match:
+            score -= 20.0 * len(missing_substantive)
         elif not author_matched_tokens:
             score -= 150.0 * len(missing_substantive)
         else:
@@ -280,12 +294,15 @@ def score_candidate(
         score += 40.0
 
     # Penalize unwanted modifier keywords using exact word boundaries
+    # Avoid penalizing artist stage names containing "dj" (e.g. "DJ Snake", "DJ Khaled")
     for kw in UNWANTED_VERSION_KEYWORDS:
         if kw in user_requested or any(part in user_requested for part in kw.split()):
             continue
 
         pattern = rf"\b{re.escape(kw)}\b"
-        if re.search(pattern, c_title) or re.search(pattern, c_author):
+        in_title = bool(re.search(pattern, c_title))
+        in_author = False if kw in ("dj", "djs") else bool(re.search(pattern, c_author))
+        if in_title or in_author:
             # Heavily penalize unrequested alternate versions/covers/parodies so official songs win
             score -= 250.0
             break
@@ -454,8 +471,8 @@ def is_playlist_url(raw_url: str) -> bool:
         if "/playlist" in u_low:
             return True
 
-    # Spotify Playlists & Albums
-    if any(sp in u_low for sp in ("spotify.com/", "spotify.link/")):
+    # Spotify Playlists & Albums (including intl-xx regional links)
+    if any(sp in u_low for sp in ("spotify.com/", "spotify.link/", "spoti.fi/", "spotify.app.link/")):
         if any(sec in u_low for sec in ("/playlist/", "/album/")):
             return True
 
@@ -464,6 +481,11 @@ def is_playlist_url(raw_url: str) -> bool:
         return True
 
     return False
+
+
+SPOTIFY_SHORT_DOMAINS: tuple[str, ...] = ("spotify.link/", "spotify.app.link/", "spoti.fi/")
+_SHORT_URL_CACHE: Dict[str, Tuple[float, str]] = {}
+_SHORT_URL_CACHE_TTL = 600.0
 
 
 class NativeExtractor:
@@ -638,7 +660,14 @@ class NativeExtractor:
                 best_score = -999.0
                 for idx, cand in enumerate(candidates[:5]):
                     c_dur = int((cand.length or 0) / 1000)
-                    sc = score_candidate(cand.title or "", cand.author or "", cleaned_query, duration=c_dur, rank=idx)
+                    sc = score_candidate(
+                        cand.title or "",
+                        cand.author or "",
+                        cleaned_query,
+                        duration=c_dur,
+                        rank=idx,
+                        is_music_catalog=True,
+                    )
                     if sc > best_score:
                         best_score = sc
                         best_cand = cand
@@ -674,7 +703,14 @@ class NativeExtractor:
                 best_score = -999.0
                 for idx, cand in enumerate(candidates[:5]):
                     c_dur = int((cand.length or 0) / 1000)
-                    sc = score_candidate(cand.title or "", cand.author or "", cleaned_query, duration=c_dur, rank=idx)
+                    sc = score_candidate(
+                        cand.title or "",
+                        cand.author or "",
+                        cleaned_query,
+                        duration=c_dur,
+                        rank=idx,
+                        is_music_catalog=True,
+                    )
                     if sc > best_score:
                         best_score = sc
                         best_cand = cand
@@ -1196,20 +1232,42 @@ class NativeExtractor:
         return None
 
     @classmethod
+    async def resolve_short_url(cls, raw_url: str) -> str:
+        """Unshorten mobile share links (spotify.link, spoti.fi, spotify.app.link) to canonical URLs."""
+        clean = (raw_url or "").strip()
+        if not clean or not any(dom in clean.lower() for dom in SPOTIFY_SHORT_DOMAINS):
+            return clean
+
+        now = time.time()
+        cached = _SHORT_URL_CACHE.get(clean)
+        if cached and now - cached[0] < _SHORT_URL_CACHE_TTL:
+            return cached[1]
+
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        }
+        try:
+            async with aiohttp.ClientSession(headers=headers) as session:
+                async with session.get(clean, allow_redirects=True, timeout=aiohttp.ClientTimeout(total=5)) as resp:
+                    resolved = str(resp.url)
+                    if resolved and resolved != clean:
+                        if len(_SHORT_URL_CACHE) >= 500:
+                            _SHORT_URL_CACHE.pop(next(iter(_SHORT_URL_CACHE)), None)
+                        _SHORT_URL_CACHE[clean] = (now, resolved)
+                        return resolved
+        except Exception as e:
+            logger.debug(f"Spotify short link redirect resolve notice: {e}")
+        return clean
+
+    @classmethod
     async def _fetch_spotify_title(cls, spotify_url: str) -> Optional[str]:
         """
         Extract track title and artist name from Spotify track URL.
         Uses official Spotify Web API if SPOTIFY_CLIENT_ID & SECRET configured in .env,
         with HTML scraper and oEmbed fallback.
         """
-        # Follow short spotify.link redirects to canonical open.spotify.com URL
-        if "spotify.link/" in spotify_url:
-            try:
-                async with aiohttp.ClientSession() as s_link:
-                    async with s_link.get(spotify_url, allow_redirects=True, timeout=aiohttp.ClientTimeout(total=6)) as r_link:
-                        spotify_url = str(r_link.url)
-            except Exception as red_err:
-                logger.debug(f"Spotify link redirect notice: {red_err}")
+        # Follow short share redirects (spotify.link, spoti.fi, spotify.app.link) to canonical open.spotify.com URL
+        spotify_url = await cls.resolve_short_url(spotify_url)
 
         track_m = re.search(r"spotify\.com/(?:intl-[a-zA-Z\-]+/)?track/([a-zA-Z0-9]+)", spotify_url)
 
@@ -1407,7 +1465,7 @@ class NativeExtractor:
             clean_u = clean_u[1:-1].strip()
 
         # spotify Playlist or Album (Do not fallback to yt-dlp to avoid DRM errors)
-        if "spotify.com/" in clean_u or "spotify.link/" in clean_u:
+        if any(sp in clean_u.lower() for sp in ("spotify.com/", "spotify.link/", "spoti.fi/", "spotify.app.link/")):
             return await cls._extract_spotify_playlist(clean_u, requester=requester)
 
         # youTube Playlist
@@ -1451,16 +1509,8 @@ class NativeExtractor:
         url: str,
         requester: str = "DJ / AutoPlay",
     ) -> Optional[PlaylistResult]:
-        """Extract all tracks from a Spotify playlist or album via embed data."""
-        # Follow redirects for short spotify mobile share URLs (spotify.link, spotify.app.link, spoti.fi)
-        if any(sp in url for sp in ("spotify.link/", "spotify.app.link/", "spoti.fi/")):
-            try:
-                hdr = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"}
-                async with aiohttp.ClientSession(headers=hdr) as s:
-                    async with s.get(url, allow_redirects=True, timeout=aiohttp.ClientTimeout(total=6)) as r:
-                        url = str(r.url)
-            except Exception as e:
-                logger.debug(f"Spotify short link redirect resolve notice: {e}")
+        """Extract tracks from a Spotify playlist or album using Official Web API (with pagination), spotifyscraper, and Embed fallback."""
+        url = await cls.resolve_short_url(url)
 
         m = re.search(r"spotify\.com/(?:intl-[a-zA-Z\-]+/)?(playlist|album)/([a-zA-Z0-9]+)", url)
         if not m:
@@ -1472,7 +1522,80 @@ class NativeExtractor:
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         }
-        # Tier 0: spotifyscraper (Universal public scraper - 0% rate limits, no Premium requirement)
+
+        def _append_api_items(raw_items: list[dict[str, Any]], out_tracks: List[PlaylistTrackItem]) -> None:
+            for it in raw_items:
+                trk = it.get("track") if entity_type == "playlist" else it
+                if not trk or not trk.get("name"):
+                    continue
+                t_title = trk.get("name", "").strip()
+                t_author = ", ".join(a.get("name", "") for a in trk.get("artists", []) if a.get("name"))
+                dur_ms = int(trk.get("duration_ms") or 0)
+                dur_sec = max(0, dur_ms // 1000)
+                t_id = trk.get("id")
+                t_url = f"https://open.spotify.com/track/{t_id}" if t_id else None
+                q_str = f"{t_title} {t_author}".strip() if t_author else t_title
+                out_tracks.append(PlaylistTrackItem(
+                    title=t_title,
+                    author=t_author or "Spotify Artist",
+                    query=q_str,
+                    duration=dur_sec,
+                    url=t_url,
+                ))
+
+        # Tier 0: Official Spotify Web API with pagination (up to 500 tracks)
+        try:
+            async with aiohttp.ClientSession() as session:
+                sp_token = await cls._get_spotify_token(session)
+                if sp_token:
+                    sp_api_url = f"https://api.spotify.com/v1/{entity_type}s/{entity_id}"
+                    sp_headers = {"Authorization": f"Bearer {sp_token}"}
+                    async with session.get(sp_api_url, headers=sp_headers, timeout=aiohttp.ClientTimeout(total=8)) as sp_resp:
+                        if sp_resp.status == 200:
+                            sp_data = await sp_resp.json()
+                            pl_title = sp_data.get("name") or "Spotify Playlist"
+                            pl_author = (
+                                sp_data.get("owner", {}).get("display_name")
+                                if entity_type == "playlist"
+                                else ", ".join(a.get("name", "") for a in sp_data.get("artists", []))
+                            )
+                            images = sp_data.get("images") or []
+                            thumbnail = images[0].get("url") if images else None
+
+                            tracks_page = sp_data.get("tracks") or {}
+                            tracks: List[PlaylistTrackItem] = []
+                            _append_api_items(tracks_page.get("items") or [], tracks)
+
+                            next_url = tracks_page.get("next")
+                            max_pages = 5  # Cap at ~500 tracks to avoid multi-minute timeouts
+                            page_idx = 0
+                            while next_url and page_idx < max_pages and len(tracks) < 500:
+                                page_idx += 1
+                                try:
+                                    async with session.get(
+                                        next_url, headers=sp_headers, timeout=aiohttp.ClientTimeout(total=6)
+                                    ) as pg_resp:
+                                        if pg_resp.status != 200:
+                                            break
+                                        pg_data = await pg_resp.json()
+                                        _append_api_items(pg_data.get("items") or [], tracks)
+                                        next_url = pg_data.get("next")
+                                except Exception:
+                                    break
+
+                            if tracks:
+                                return PlaylistResult(
+                                    title=clean_track_title(pl_title),
+                                    author=pl_author or "Spotify",
+                                    url=url,
+                                    tracks=tracks[:500],
+                                    thumbnail=thumbnail,
+                                    requester=requester,
+                                )
+        except Exception as e:
+            logger.debug(f"Spotify API playlist extraction notice: {e}")
+
+        # Tier 1: spotifyscraper (Public scraper fallback when API keys unset or blocked)
         try:
             from spotify_scraper import SpotifyClient
             def _scrape_sync():
@@ -1515,54 +1638,10 @@ class NativeExtractor:
         except Exception as e:
             logger.debug(f"spotifyscraper extraction notice: {e}")
 
+        # Tier 2: Spotify Embed HTML (__NEXT_DATA__) fallback
         try:
             html_text: Optional[str] = None
             async with aiohttp.ClientSession() as session:
-                # Tier 0: Official Spotify Web API (Fastest, 100% accurate, no scraping blocks)
-                sp_token = await cls._get_spotify_token(session)
-                if sp_token:
-                    sp_api_url = f"https://api.spotify.com/v1/{entity_type}s/{entity_id}"
-                    sp_headers = {"Authorization": f"Bearer {sp_token}"}
-                    async with session.get(sp_api_url, headers=sp_headers, timeout=aiohttp.ClientTimeout(total=8)) as sp_resp:
-                        if sp_resp.status == 200:
-                            sp_data = await sp_resp.json()
-                            pl_title = sp_data.get("name") or "Spotify Playlist"
-                            pl_author = sp_data.get("owner", {}).get("display_name") if entity_type == "playlist" else ", ".join(a.get("name", "") for a in sp_data.get("artists", []))
-                            images = sp_data.get("images") or []
-                            thumbnail = images[0].get("url") if images else None
-
-                            raw_items = (sp_data.get("tracks", {}).get("items") or []) if entity_type == "playlist" else (sp_data.get("tracks", {}).get("items") or [])
-                            tracks: List[PlaylistTrackItem] = []
-                            for it in raw_items:
-                                trk = it.get("track") if entity_type == "playlist" else it
-                                if not trk or not trk.get("name"):
-                                    continue
-                                t_title = trk.get("name", "").strip()
-                                t_author = ", ".join(a.get("name", "") for a in trk.get("artists", []) if a.get("name"))
-                                dur_ms = int(trk.get("duration_ms") or 0)
-                                dur_sec = max(0, dur_ms // 1000)
-                                t_id = trk.get("id")
-                                t_url = f"https://open.spotify.com/track/{t_id}" if t_id else None
-                                q_str = f"{t_title} {t_author}".strip() if t_author else t_title
-                                tracks.append(PlaylistTrackItem(
-                                    title=t_title,
-                                    author=t_author or "Spotify Artist",
-                                    query=q_str,
-                                    duration=dur_sec,
-                                    url=t_url,
-                                ))
-
-                            if tracks:
-                                return PlaylistResult(
-                                    title=clean_track_title(pl_title),
-                                    author=pl_author or "Spotify",
-                                    url=url,
-                                    tracks=tracks,
-                                    thumbnail=thumbnail,
-                                    requester=requester,
-                                )
-
-                # Primary Fallback: Spotify Embed scraper
                 async with session.get(embed_url, headers=headers, timeout=aiohttp.ClientTimeout(total=8)) as resp:
                     if resp.status == 200:
                         html_text = await resp.text()
@@ -1653,6 +1732,7 @@ class NativeExtractor:
             "extract_flat": True,
             "skip_download": True,
             "ignoreerrors": True,
+            "playlistend": 50 if list_id.upper().startswith(("RD", "UL", "PU")) else 200,
             "socket_timeout": 12,
             "source_address": "0.0.0.0",
             "extractor_args": {

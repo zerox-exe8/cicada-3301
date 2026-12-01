@@ -19,6 +19,26 @@ if TYPE_CHECKING:
 logger = logging.getLogger("Kyro.Music.Play")
 
 
+def _track_from_playlist_item(item: object, pl_thumbnail: Optional[str], author: discord.abc.User) -> Track:
+    """Build a Track from an extracted playlist item without duplicating constructor logic."""
+    t_title = getattr(item, "title", "Unknown Track")
+    t_author = getattr(item, "author", "Unknown Artist")
+    t_query = getattr(item, "query", None) or f"{t_title} {t_author}".strip()
+    trk = Track(
+        title=t_title,
+        author=t_author,
+        url=getattr(item, "url", None) or "",
+        stream_url="",
+        duration=int(getattr(item, "duration", 0) or 0),
+        thumbnail=getattr(item, "thumbnail", None) or pl_thumbnail,
+        requester=author.display_name,
+        requester_id=author.id,
+        query=t_query,
+    )
+    trk._playable = getattr(item, "_playable", None)
+    return trk
+
+
 async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] = None) -> None:
     """Execute native play command."""
     search_msg: Optional[discord.Message] = None
@@ -200,7 +220,10 @@ async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] =
     if clean_q.startswith("<") and clean_q.endswith(">"):
         clean_q = clean_q[1:-1].strip()
 
-    from src.cogs.music._extractor import YOUTUBE_URL_REGEX
+    from src.cogs.music._extractor import SPOTIFY_SHORT_DOMAINS, YOUTUBE_URL_REGEX
+    if any(dom in clean_q.lower() for dom in SPOTIFY_SHORT_DOMAINS):
+        clean_q = await NativeExtractor.resolve_short_url(clean_q)
+
     # Only sanitize if it is a single video URL, NEVER strip playlist ID
     if not is_playlist_url(clean_q):
         yt_vid_m = YOUTUBE_URL_REGEX.search(clean_q)
@@ -241,31 +264,9 @@ async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] =
                 if target_idx != -1:
                     first_item = pl.tracks[target_idx]
                     other_items = pl.tracks[target_idx + 1:] + pl.tracks[:target_idx]
-                    first_track = Track(
-                        title=first_item.title,
-                        author=first_item.author,
-                        url=first_item.url or clean_q,
-                        stream_url="",
-                        duration=first_item.duration,
-                        thumbnail=first_item.thumbnail or pl.thumbnail,
-                        requester=ctx.author.display_name,
-                        requester_id=ctx.author.id,
-                        query=first_item.query or f"{first_item.title} {first_item.author}",
-                    )
-                    first_track._playable = getattr(first_item, "_playable", None)
+                    first_track = _track_from_playlist_item(first_item, pl.thumbnail, ctx.author)
                     remaining_tracks = [
-                        Track(
-                            title=it.title,
-                            author=it.author,
-                            url=it.url or clean_q,
-                            stream_url="",
-                            duration=it.duration,
-                            thumbnail=it.thumbnail or pl.thumbnail,
-                            requester=ctx.author.display_name,
-                            requester_id=ctx.author.id,
-                            query=it.query or f"{it.title} {it.author}",
-                        )
-                        for it in other_items
+                        _track_from_playlist_item(it, pl.thumbnail, ctx.author) for it in other_items
                     ]
                 elif target_vid:
                     # Video is outside initial playlist batch: resolve video directly to guarantee exact song plays
@@ -279,47 +280,13 @@ async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] =
                     if resolved_t:
                         first_track = resolved_t
                         remaining_tracks = [
-                            Track(
-                                title=it.title,
-                                author=it.author,
-                                url=it.url or clean_q,
-                                stream_url="",
-                                duration=it.duration,
-                                thumbnail=it.thumbnail or pl.thumbnail,
-                                requester=ctx.author.display_name,
-                                requester_id=ctx.author.id,
-                                query=it.query or f"{it.title} {it.author}",
-                            )
-                            for it in pl.tracks
+                            _track_from_playlist_item(it, pl.thumbnail, ctx.author) for it in pl.tracks
                         ]
 
                 if not first_track:
-                    first_item = pl.tracks[0]
-                    first_track = Track(
-                        title=first_item.title,
-                        author=first_item.author,
-                        url=first_item.url or clean_q,
-                        stream_url="",
-                        duration=first_item.duration,
-                        thumbnail=first_item.thumbnail or pl.thumbnail,
-                        requester=ctx.author.display_name,
-                        requester_id=ctx.author.id,
-                        query=first_item.query or f"{first_item.title} {first_item.author}",
-                    )
-                    first_track._playable = getattr(first_item, "_playable", None)
+                    first_track = _track_from_playlist_item(pl.tracks[0], pl.thumbnail, ctx.author)
                     remaining_tracks = [
-                        Track(
-                            title=it.title,
-                            author=it.author,
-                            url=it.url or clean_q,
-                            stream_url="",
-                            duration=it.duration,
-                            thumbnail=it.thumbnail or pl.thumbnail,
-                            requester=ctx.author.display_name,
-                            requester_id=ctx.author.id,
-                            query=it.query or f"{it.title} {it.author}",
-                        )
-                        for it in pl.tracks[1:]
+                        _track_from_playlist_item(it, pl.thumbnail, ctx.author) for it in pl.tracks[1:]
                     ]
 
                 # Ensure voice connection is ready before queueing & playing
@@ -344,15 +311,18 @@ async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] =
                     await player.add_tracks(remaining_tracks)
 
                 # 2. Immediately send/edit the Queued Playlist confirmation card!
+                safe_pl_title = (pl.title or "Playlist").replace("[", "(").replace("]", ")")
+                safe_first_title = (first_track.title or "Unknown Track").replace("[", "(").replace("]", ")")
+                first_link = f"[{safe_first_title}]({first_track.url})" if first_track.url else f"**{safe_first_title}**"
                 pl_card = KyroContainer(accent_color=None)
                 pl_card.add_section(
                     content=(
-                        f"**Queued Playlist: [{pl.title}]({clean_q})**\n"
+                        f"**Queued Playlist: [{safe_pl_title}]({clean_q})**\n"
                         f"> **Total Tracks:** `{len(pl.tracks)} songs`\n"
-                        f"> **Now Playing:** [{first_track.title}]({first_track.url}) by `{first_track.author}`\n"
+                        f"> **Now Playing:** {first_link} by `{first_track.author}`\n"
                         f"> **Requested By:** `{ctx.author.display_name}`"
                     ) if was_idle else (
-                        f"**Queued Playlist: [{pl.title}]({clean_q})**\n"
+                        f"**Queued Playlist: [{safe_pl_title}]({clean_q})**\n"
                         f"> **Total Tracks Added:** `{len(pl.tracks)} songs`\n"
                         f"> **Requested By:** `{ctx.author.display_name}`"
                     )
@@ -433,8 +403,11 @@ async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] =
         track: Optional[Track] = None
         lookup_target = clean_q
 
-        # If single Spotify track URL, resolve metadata title first
-        if any(sp in lookup_target for sp in ("spotify.com/track/", "spotify.link/", "spotify:track:")):
+        # If single Spotify track URL (including intl-xx and mobile short links), resolve metadata title first
+        if any(
+            sp in lookup_target.lower()
+            for sp in ("spotify.com/", "spotify.link/", "spoti.fi/", "spotify.app.link/", "spotify:track:")
+        ):
             try:
                 sp_title = await asyncio.wait_for(
                     NativeExtractor._fetch_spotify_title(lookup_target),

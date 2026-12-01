@@ -46,6 +46,7 @@ class PlaylistTrackItem:
     query: str
     duration: int = 0
     url: Optional[str] = None
+    thumbnail: Optional[str] = None
 
 
 @dataclass

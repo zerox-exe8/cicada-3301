@@ -212,11 +212,18 @@ async def execute_stay(cog: Music, ctx: commands.Context) -> None:
         return
 
     # Debounce: hybrid commands can fire twice (prefix + slash invocation) or
-    # users double-click the slash command. Ignore repeated calls within 3s.
+    # users double-click the slash command. Ignore rapid prefix duplicates,
+    # while replying cleanly if a slash interaction is waiting for an answer.
     guild_id = ctx.guild.id
     now = time.monotonic()
     last = _247_last_toggle.get(guild_id, 0.0)
     if now - last < _247_DEBOUNCE_SECONDS:
+        if ctx.interaction:
+            existing = cog.controller.get_player(guild_id)
+            cur_state = "ENABLED" if (existing and getattr(existing, "is_247", False)) else "DISABLED"
+            container = KyroContainer(accent_color=None)
+            container.add_text(f"**24/7 Mode is currently:** `{cur_state}` *(please wait a moment before toggling again)*")
+            await send_container_response(ctx, container, ephemeral=True)
         return
     _247_last_toggle[guild_id] = now
 

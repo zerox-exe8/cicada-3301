@@ -8,6 +8,7 @@ asyncpg==0.31.0
 wavelink==3.5.2
 
 # Audio & Extraction
+audioop-lts>=0.2.1; python_version >= "3.13"
 yt-dlp==2025.9.26
 pyDes==2.0.1
 static-ffmpeg==3.0

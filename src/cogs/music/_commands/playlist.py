@@ -80,7 +80,7 @@ async def handle_like(ctx: CustomContext, cog: Music) -> None:
         return
 
     playlist_id = pl_row["id"]
-    save_title = (current.title or "Unknown Track")[:250]
+    save_title = (current.title or "Unknown Track")[:250].replace("[", "(").replace("]", ")")
     save_author = (current.author or "Official Artist")[:250]
 
     # check for duplicate track in Favorites
@@ -104,11 +104,16 @@ async def handle_like(ctx: CustomContext, cog: Music) -> None:
         track_web_url,
     )
 
+    track_disp = (
+        f"[{save_title}]({track_web_url})"
+        if track_web_url and track_web_url.startswith(("http://", "https://"))
+        else f"**{save_title}**"
+    )
     container = KyroContainer(accent_color=None)
     container.add_section(
         content=(
             f"**Added to Favorites**\n"
-            f"> **Track:** [{save_title}]({track_web_url}) by `{save_author}`\n"
+            f"> **Track:** {track_disp} by `{save_author}`\n"
             f"> **Playlist:** `Favorites`"
         ),
         accessory={"type": 11, "media": {"url": current.thumbnail}} if current.thumbnail else None,
@@ -327,14 +332,15 @@ async def handle_playlist(
         clean_pl_name = name.strip()
 
         # Handle external playlist URL import: ?playlist add <name> <playlist_url>
-        if query and is_playlist_url(query):
+        resolved_import_q = await NativeExtractor.resolve_short_url(query) if query else ""
+        if resolved_import_q and is_playlist_url(resolved_import_q):
             wait_c = KyroContainer(accent_color=None)
-            wait_c.add_text(f"**Importing playlist:** `{query}`...")
+            wait_c.add_text(f"**Importing playlist:** `{resolved_import_q}`...")
             await send_container_response(ctx, wait_c)
 
-            pl_result = await NativeExtractor.extract_playlist(query, requester=ctx.author.display_name)
+            pl_result = await NativeExtractor.extract_playlist(resolved_import_q, requester=ctx.author.display_name)
             if not pl_result or not pl_result.tracks:
-                await ctx.send_warning(f"Could not load playlist from `{query}`.")
+                await ctx.send_warning(f"Could not load playlist from `{resolved_import_q}`.")
                 return
 
             await db.execute(
@@ -370,11 +376,12 @@ async def handle_playlist(
                 except Exception as db_err:
                     logger.debug(f"Playlist track insert notice: {db_err}")
 
+            safe_pl_src_title = (pl_result.title or "Playlist").replace("[", "(").replace("]", ")")
             container = KyroContainer(accent_color=None)
             container.add_section(
                 content=(
                     f"**Imported Playlist to `{pl_row['playlist_name']}`**\n"
-                    f"> **Source:** [{pl_result.title}]({pl_result.url})\n"
+                    f"> **Source:** [{safe_pl_src_title}]({pl_result.url})\n"
                     f"> **Imported Songs:** `{added_count}` / `{pl_result.track_count}` songs\n"
                     f"> **Curator:** `{pl_result.author}`"
                 )
@@ -445,11 +452,13 @@ async def handle_playlist(
             url_to_save,
         )
 
+        safe_title_disp = (title_to_save or "Unknown Track").replace("[", "(").replace("]", ")")
+        title_link = f"[{safe_title_disp}]({url_to_save})" if url_to_save else f"**{safe_title_disp}**"
         container = KyroContainer(accent_color=None)
         container.add_section(
             content=(
                 f"**Added to `{pl_row['playlist_name']}`**\n"
-                f"> [{title_to_save}]({url_to_save}) by `{author_to_save}`"
+                f"> {title_link} by `{author_to_save}`"
             )
         )
         await send_container_response(ctx, container)
@@ -532,9 +541,11 @@ async def handle_playlist(
 
         # Check if user passed an external playlist URL (e.g. ?playlist play https://open.spotify.com/playlist/...)
         target_candidate = f"{name} {query}".strip() if query else (name or "").strip()
-        if is_playlist_url(target_candidate) or (name and is_playlist_url(name)):
+        resolved_cand = await NativeExtractor.resolve_short_url(target_candidate)
+        resolved_name = await NativeExtractor.resolve_short_url(name.strip()) if name else ""
+        if is_playlist_url(resolved_cand) or (resolved_name and is_playlist_url(resolved_name)):
             from src.cogs.music._commands.play import execute_play
-            await execute_play(cog, ctx, target_candidate if is_playlist_url(target_candidate) else name)
+            await execute_play(cog, ctx, resolved_cand if is_playlist_url(resolved_cand) else resolved_name)
             return
 
         # Support multi-word playlist names without quotes (e.g. ?playlist play Chill Vibes)
@@ -576,6 +587,7 @@ async def handle_playlist(
             pl_row=pl_row,
             tracks=tracks,
             shuffle=(act == "shuffle"),
+            interaction=ctx.interaction,
         )
         return
 

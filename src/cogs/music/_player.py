@@ -190,6 +190,8 @@ class GuildPlayer:
         self.loop_mode: str = "off"  # "off", "track", "queue"
         self.smart_autoplay: bool = False
         self.autoplay_history: Set[str] = set()
+        self._autoplay_last_artist: str = ""
+        self._autoplay_same_artist_count: int = 0
         self.is_247: bool = False
         self._is_paused: bool = False
 
@@ -579,6 +581,12 @@ class GuildPlayer:
 
         self.current = track
         self.autoplay_history.add(track.title.lower())
+        norm_artist = (track.author or "").split(",")[0].strip().lower()
+        if norm_artist and norm_artist == self._autoplay_last_artist:
+            self._autoplay_same_artist_count += 1
+        else:
+            self._autoplay_last_artist = norm_artist
+            self._autoplay_same_artist_count = 1 if norm_artist else 0
         self._was_paused_for_empty_vc = False
         self._is_paused = False
         self.cancel_empty_vc_timer(auto_resume=False)
@@ -729,9 +737,17 @@ class GuildPlayer:
                     logger.debug(f"Video ID YouTube resolution error for '{url}': {e}")
 
         # ── Priority 3: High-Speed YouTube Music Search (~0.8s) ──
-        from src.cogs.music._extractor import clean_track_title
+        from src.cogs.music._extractor import OFFICIAL_MUSIC_LABELS, clean_track_title, score_candidate
         clean_title = clean_track_title(track.title) if track.title else ""
-        raw_author = track.author if (track.author and "spotify" not in track.author.lower() and "unknown" not in track.author.lower() and "artist" != track.author.lower() and "youtube" != track.author.lower()) else ""
+        author_low = (track.author or "").strip().lower()
+        is_generic_or_label = (
+            not author_low
+            or "spotify" in author_low
+            or "unknown" in author_low
+            or author_low in ("artist", "youtube", "soundcloud artist", "official artist")
+            or any(lbl in author_low for lbl in OFFICIAL_MUSIC_LABELS)
+        )
+        raw_author = "" if is_generic_or_label else track.author
 
         # Clean title of video junk like (Official Video), [Music Video], etc. so YouTube Music matches the exact song
         import re
@@ -740,6 +756,24 @@ class GuildPlayer:
 
         full_query = f"{pure_title} {raw_author}".strip() or track.query or track.title or ""
 
+        def _pick_best(cands: list[Any], q_str: str, *, is_catalog: bool) -> Optional[Any]:
+            best = None
+            best_sc = -999.0
+            for idx, cand in enumerate(cands[:5]):
+                c_dur = int((getattr(cand, "length", 0) or 0) / 1000)
+                sc = score_candidate(
+                    getattr(cand, "title", "") or "",
+                    getattr(cand, "author", "") or "",
+                    q_str,
+                    duration=c_dur,
+                    rank=idx,
+                    is_music_catalog=is_catalog,
+                )
+                if sc > best_sc:
+                    best_sc = sc
+                    best = cand
+            return best if best is not None and best_sc > -40.0 else (cands[0] if cands else None)
+
         if full_query:
             try:
                 results = await asyncio.wait_for(
@@ -747,9 +781,11 @@ class GuildPlayer:
                     timeout=5.0,
                 )
                 if results:
-                    p = results[0] if isinstance(results, list) else results.tracks[0]
-                    track._playable = p
-                    return p
+                    cands = results if isinstance(results, list) else results.tracks
+                    p = _pick_best(cands, full_query, is_catalog=True)
+                    if p:
+                        track._playable = p
+                        return p
             except Exception as e:
                 logger.debug(f"YouTube Music search error for '{full_query}': {e}")
 
@@ -762,9 +798,11 @@ class GuildPlayer:
                     timeout=5.0,
                 )
                 if results:
-                    p = results[0] if isinstance(results, list) else results.tracks[0]
-                    track._playable = p
-                    return p
+                    cands = results if isinstance(results, list) else results.tracks
+                    p = _pick_best(cands, search_target, is_catalog=False)
+                    if p:
+                        track._playable = p
+                        return p
             except Exception as e:
                 logger.debug(f"YouTube fallback search error for '{search_target}': {e}")
 
@@ -889,6 +927,8 @@ class GuildPlayer:
         self.queue.clear()
         self.current = None
         self.autoplay_history.clear()
+        self._autoplay_last_artist = ""
+        self._autoplay_same_artist_count = 0
         self._was_paused_for_empty_vc = False
         self._is_paused = False
 
@@ -1110,7 +1150,10 @@ class GuildPlayer:
             # Smart Autoplay AI recommendation
             try:
                 rec = await NativeSmartAutoplay.get_next_recommendation(
-                    self.current, self.autoplay_history, self.bot.db
+                    self.current,
+                    self.autoplay_history,
+                    self.bot.db,
+                    consecutive_same_artist=self._autoplay_same_artist_count,
                 )
                 if rec:
                     rec.requester = "⚡ Smart Autoplay"
@@ -1287,10 +1330,13 @@ class GuildPlayer:
     # ── Inactivity Timers ──
 
     def cancel_empty_vc_timer(self, auto_resume: bool = False) -> None:
-        """Cancel idle disconnect timer."""
+        """Cancel idle disconnect timer and optionally auto-resume playback paused for empty VC."""
         if self._empty_vc_task and not self._empty_vc_task.done():
             self._empty_vc_task.cancel()
             self._empty_vc_task = None
+        if auto_resume and getattr(self, "_was_paused_for_empty_vc", False):
+            self.resume()
+            self._was_paused_for_empty_vc = False
 
     def schedule_empty_vc_timer(self) -> None:
         """Schedule disconnect after 3 minutes of idle queue."""

@@ -181,6 +181,23 @@ class NativeSmartAutoplay:
 
         import wavelink
 
+        _AUTOPLAY_BAD_KEYWORDS = (
+            "cover", "karaoke", "ringtone", "8d", "slowed", "reverb",
+            "lofi", "lo-fi", "nightcore", "mashup", "parody", "reaction",
+            "jukebox", "full album", "nonstop", "non-stop",
+        )
+        curr_low = (current_track.title or "").lower()
+
+        def _is_clean_autoplay(cand: Any) -> bool:
+            c_title = (getattr(cand, "title", "") or "").lower()
+            c_dur = int((getattr(cand, "length", 0) or 0) / 1000)
+            if c_dur and (c_dur < 60 or c_dur > 600):
+                return False
+            for kw in _AUTOPLAY_BAD_KEYWORDS:
+                if kw not in curr_low and re.search(rf"\b{re.escape(kw)}\b", c_title):
+                    return False
+            return True
+
         # Strategy 1: YouTube Music Candidate Recommendations (High Audio Fidelity)
         for q in queries:
             try:
@@ -190,7 +207,9 @@ class NativeSmartAutoplay:
                 )
                 if res:
                     tracks = res if isinstance(res, list) else getattr(res, "tracks", [])
-                    for top in tracks[:5]:
+                    for top in tracks[:8]:
+                        if not _is_clean_autoplay(top):
+                            continue
                         top_norm = normalize_history_title(top.title or "")
                         if top_norm and top_norm not in played_history and top_norm != norm_curr_title:
                             trk = Track(
@@ -219,7 +238,9 @@ class NativeSmartAutoplay:
                 )
                 if res:
                     tracks = res if isinstance(res, list) else getattr(res, "tracks", [])
-                    for top in tracks[:5]:
+                    for top in tracks[:8]:
+                        if not _is_clean_autoplay(top):
+                            continue
                         top_norm = normalize_history_title(top.title or "")
                         if top_norm and top_norm not in played_history and top_norm != norm_curr_title:
                             trk = Track(

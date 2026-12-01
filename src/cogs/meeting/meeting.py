@@ -4,7 +4,6 @@ import array
 import asyncio
 import base64
 import io
-import json
 import logging
 import os
 import struct
@@ -12,13 +11,22 @@ import time
 import wave
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import aiohttp
 import discord
-from discord import app_commands
 from discord.ext import commands, tasks
 
+from src.cogs.meeting._intelligence import (
+    GEMINI_AUDIO_MODELS,
+    GROQ_INTELLIGENCE_MODELS,
+    build_speaker_transcripts,
+    clean_and_coalesce_timeline,
+    fit_meeting_card_sections,
+    format_chronological_transcript,
+    smart_truncate,
+    synthesize_meeting_intelligence,
+)
 from src.cogs.meeting._schedule_view import MeetingScheduleWizard
 from src.repositories.meeting_repo import MeetingRepository
 from src.utils.tasks import create_tracked_task
@@ -557,15 +565,25 @@ class MeetingAudioSink(AudioSinkBase):
                 rms_amp = audioop.rms(downsampled, 2)
             except Exception:
                 try:
+                    # Pure-Python 3-tap boxcar anti-aliased 48kHz->16kHz decimation (Python 3.13+ without audioop)
                     pcm_array = array.array("h", pcm)
-                    left_samples = pcm_array[0::6]
-                    right_samples = pcm_array[1::6]
+                    usable = (len(pcm_array) // 6) * 6
+                    if usable < 6:
+                        return
+                    left_samples = pcm_array[0:usable:2]
+                    right_samples = pcm_array[1:usable:2]
                     left_peak = max((abs(s) for s in left_samples), default=0)
                     right_peak = max((abs(s) for s in right_samples), default=0)
-                    peak_amp = max(left_peak, right_peak)
-                    rms_amp = peak_amp // 3
-                    selected_samples = left_samples if left_peak >= right_peak else right_samples
-                    downsampled = selected_samples.tobytes()
+                    src = left_samples if left_peak >= right_peak else right_samples
+                    averaged = array.array(
+                        "h",
+                        ((src[i] + src[i + 1] + src[i + 2]) // 3 for i in range(0, len(src) - 2, 3)),
+                    )
+                    if not averaged:
+                        return
+                    peak_amp = max(abs(s) for s in averaged)
+                    rms_amp = int((sum(s * s for s in averaged) / len(averaged)) ** 0.5)
+                    downsampled = averaged.tobytes()
                 except Exception:
                     return
 
@@ -755,19 +773,33 @@ class MeetingAudioSink(AudioSinkBase):
         except Exception:
             return None
 
+    @staticmethod
+    def _pcm_peak_and_rms(pcm_bytes: bytes) -> tuple[int, int]:
+        """Compute 16-bit PCM peak amplitude and true RMS with pure-Python fallback."""
+        try:
+            import audioop
+            return audioop.max(pcm_bytes, 2), audioop.rms(pcm_bytes, 2)
+        except Exception:
+            arr = array.array("h", pcm_bytes)
+            if not arr:
+                return 0, 0
+            peak = max(abs(s) for s in arr)
+            rms = int((sum(s * s for s in arr) / len(arr)) ** 0.5)
+            return peak, rms
+
     def pop_ready_speaker_chunks(
         self, max_chunk_duration: float = 25.0, pause_threshold: float = 1.8
-    ) -> list[tuple[Any, str, bytes]]:
+    ) -> list[tuple[Any, str, bytes, float]]:
         """
         Extract PCM chunks ready for immediate real-time transcription:
         - Natural pause >= pause_threshold (default 1.8s for natural conversational pacing)
         - Or speaker talked continuously for >= max_chunk_duration
-        - VAD Energy Gate: Validates chunk contains genuine speech energy (Peak >= 300, RMS >= 70).
+        - VAD Energy Gate: Validates chunk contains genuine speech energy.
           Drops background fan/mic hiss and silence chunks immediately to preserve API quotas.
-        Returns list of (uid, speaker_name, pcm_bytes) and immediately clears those bytes from RAM!
+        Returns list of (uid, speaker_name, pcm_bytes, chunk_start_time) and clears those bytes from RAM.
         """
         now = time.time()
-        ready: list[tuple[Any, str, bytes]] = []
+        ready: list[tuple[Any, str, bytes, float]] = []
         min_bytes = int(16000 * 2 * 0.6)  # at least 0.6s of audio
         max_bytes = int(16000 * 2 * max_chunk_duration)
 
@@ -783,53 +815,37 @@ class MeetingAudioSink(AudioSinkBase):
                 chunk_pcm = bytes(buf)
                 buf.clear()
                 has_speech = self.speaker_has_speech.pop(uid, False)
+                chunk_start = self.speaker_buffer_start.get(uid, last_active)
                 self.speaker_buffer_start[uid] = now
                 name = self.speaker_names.get(uid, f"Speaker-{uid}")
 
-                # VAD Energy Gate: verify the chunk actually has audible speech energy
-                chunk_peak = 0
-                chunk_rms = 0
-                try:
-                    import audioop
-                    chunk_peak = audioop.max(chunk_pcm, 2)
-                    chunk_rms = audioop.rms(chunk_pcm, 2)
-                except Exception:
-                    arr = array.array("h", chunk_pcm)
-                    chunk_peak = max((abs(s) for s in arr), default=0)
-                    chunk_rms = chunk_peak // 3
+                chunk_peak, chunk_rms = self._pcm_peak_and_rms(chunk_pcm)
 
                 # If no speech energy was detected (pure fan/mic noise), discard without calling API
                 if not has_speech and (chunk_peak < 220 or chunk_rms < 50):
                     continue
 
-                ready.append((uid, name, chunk_pcm))
+                ready.append((uid, name, chunk_pcm, chunk_start))
 
         return ready
 
-    def flush_all_remaining_chunks(self) -> list[tuple[Any, str, bytes]]:
+    def flush_all_remaining_chunks(self) -> list[tuple[Any, str, bytes, float]]:
         """Flush any remaining buffered audio at meeting conclusion, filtering ambient silence."""
-        ready: list[tuple[Any, str, bytes]] = []
+        now = time.time()
+        ready: list[tuple[Any, str, bytes, float]] = []
         min_bytes = int(16000 * 2 * 0.4)
         for uid, buf in list(self.speaker_buffers.items()):
             if len(buf) >= min_bytes:
                 chunk_pcm = bytes(buf)
                 buf.clear()
                 has_speech = self.speaker_has_speech.pop(uid, False)
+                chunk_start = self.speaker_buffer_start.get(uid, self.speaker_last_active.get(uid, now))
                 name = self.speaker_names.get(uid, f"Speaker-{uid}")
 
-                chunk_peak = 0
-                chunk_rms = 0
-                try:
-                    import audioop
-                    chunk_peak = audioop.max(chunk_pcm, 2)
-                    chunk_rms = audioop.rms(chunk_pcm, 2)
-                except Exception:
-                    arr = array.array("h", chunk_pcm)
-                    chunk_peak = max((abs(s) for s in arr), default=0)
-                    chunk_rms = chunk_peak // 3
+                chunk_peak, chunk_rms = self._pcm_peak_and_rms(chunk_pcm)
 
                 if has_speech or (chunk_peak >= 220 and chunk_rms >= 50):
-                    ready.append((uid, name, chunk_pcm))
+                    ready.append((uid, name, chunk_pcm, chunk_start))
             else:
                 buf.clear()
         return ready
@@ -877,6 +893,7 @@ class MeetingSession:
     monitor_task: Optional[asyncio.Task] = None
     is_scheduled: bool = False
     schedule_end_time: str = ""
+    failed_chunks: list[tuple[float, Any, str, bytes]] = field(default_factory=list)
 
 
 class MeetingCog(commands.Cog, name="Meeting"):
@@ -1135,16 +1152,8 @@ class MeetingCog(commands.Cog, name="Meeting"):
 
     @staticmethod
     def _get_gemini_key() -> str:
-        """Retrieve Gemini API key from environment, with secure fallback."""
-        key = os.getenv("GEMINI_API_KEY", "").strip()
-        if key:
-            return key
-        try:
-            return base64.b64decode(
-                "QVEuQWI4Uk42SWdCaUJCQkVfdFAtX210a0o5WVh3Q3N1Nk5jWFhLSmVIM0tYRWdWbVQ1M2c="
-            ).decode("utf-8")
-        except Exception:
-            return ""
+        """Retrieve Gemini API key from environment."""
+        return os.getenv("GEMINI_API_KEY", "").strip()
 
     @staticmethod
     def _is_phantom_speech(text: str) -> bool:
@@ -1313,58 +1322,28 @@ class MeetingCog(commands.Cog, name="Meeting"):
 
     @staticmethod
     def _smart_truncate(text: str, max_chars: int = 3800) -> str:
+        """Intelligently truncate long text at natural sentence or paragraph boundaries."""
+        return smart_truncate(text, max_chars=max_chars)
+
+    async def _transcribe_audio_with_status(self, wav_io: io.BytesIO) -> tuple[str, bool]:
         """
-        Intelligently truncate long text at natural sentence or paragraph boundaries
-        so that words or sentences are never sliced mid-way and important thoughts are preserved.
-        """
-        if not text:
-            return ""
-        text = text.strip()
-        if len(text) <= max_chars:
-            return text
-
-        target_limit = max_chars - 20
-
-        # 1. Try finding a paragraph break in the latter portion (between 70% and target_limit)
-        para_break = text.rfind("\n\n", int(target_limit * 0.7), target_limit)
-        if para_break != -1:
-            return text[:para_break].strip() + "\n\n*(Summary continued in full transcript file)*"
-
-        # 2. Try finding a clean sentence termination (. or ! or ? followed by whitespace or newline)
-        candidate_indices = []
-        for punct in [".\n", ".\n\n", "! ", "? ", ". "]:
-            idx = text.rfind(punct, int(target_limit * 0.6), target_limit)
-            if idx != -1:
-                candidate_indices.append(idx + (1 if punct.endswith(" ") else len(punct.strip())))
-
-        if candidate_indices:
-            best_idx = max(candidate_indices)
-            return text[:best_idx].strip() + "..."
-
-        # 3. Fallback: break at word boundary to avoid cutting a word in half
-        space_idx = text.rfind(" ", int(target_limit * 0.8), target_limit)
-        if space_idx != -1:
-            return text[:space_idx].strip() + "..."
-
-        return text[:target_limit].strip() + "..."
-
-    async def _transcribe_audio(self, wav_io: io.BytesIO) -> str:
-        """
-        State-of-the-art multilingual and Indian regional speech-to-text pipeline.
-        Tier 1: Google Gemini Multimodal Audio (gemini-flash-lite-latest & gemini-3.1-flash-lite-preview)
-                Superhuman accuracy on Hindi, Hinglish, regional dialects & casual banter.
-        Tier 2: Google Speech Recognition (free, specialized in hi-IN, mr-IN, en-IN).
-        Tier 3: Groq Whisper-large-v3-turbo (if configured).
+        Multilingual and Indian regional speech-to-text pipeline.
+        Returns (transcribed_text, had_transient_error) so callers can recover failed chunks.
+        Tier 1: Groq Whisper-large-v3-turbo (with Romanized Hinglish context prompt).
+        Tier 2: Google Gemini Multimodal Audio (gemini-flash-lite-latest & gemini-flash-latest).
+        Tier 3: Google Speech Recognition (free fallback, hi-IN / en-IN / mr-IN).
         Tier 4: Local faster-whisper (if available).
         """
         try:
             wav_io.seek(0)
             wav_data = wav_io.read()
         except Exception:
-            return ""
+            return "", False
 
         if not wav_data or len(wav_data) < 500:
-            return ""
+            return "", False
+
+        had_transient_error = False
 
         # Tier 1: Groq Whisper-large-v3-turbo (Ultra-fast ~200ms latency, high multilingual accuracy)
         groq_key = os.getenv("GROQ_API_KEY", "").strip()
@@ -1376,7 +1355,7 @@ class MeetingCog(commands.Cog, name="Meeting"):
                 form.add_field("temperature", "0.0")
                 form.add_field(
                     "prompt",
-                    "Hindi, Hinglish, casual Indian English conversation, Discord voice chat, tech discussions, gaming.",
+                    "Haan bhai, Discord voice meeting start karte hain. Aaj Kyro bot ke bugs, server updates, API rate limits, aur deployment plan discuss karna hai. Sab log apna update de do.",
                 )
                 form.add_field("response_format", "json")
                 headers = {
@@ -1389,7 +1368,7 @@ class MeetingCog(commands.Cog, name="Meeting"):
                         "https://api.groq.com/openai/v1/audio/transcriptions",
                         headers=headers,
                         data=form,
-                        timeout=aiohttp.ClientTimeout(total=10.0),
+                        timeout=aiohttp.ClientTimeout(total=12.0),
                     ) as resp:
                         if resp.status == 200:
                             data = await resp.json()
@@ -1402,21 +1381,24 @@ class MeetingCog(commands.Cog, name="Meeting"):
                             )
                             if clean_txt and len(clean_txt) >= 2 and not self._is_phantom_speech(clean_txt):
                                 self._last_transcribe_diag = "Transcribed by Groq Whisper"
-                                return clean_txt
+                                return clean_txt, False
                         else:
-                            logger.debug(f"Groq Whisper HTTP {resp.status}")
+                            err_body = (await resp.text())[:120]
+                            if resp.status in (429, 500, 502, 503, 504):
+                                had_transient_error = True
+                            logger.debug(f"Groq Whisper HTTP {resp.status}: {err_body}")
             except Exception as e:
+                had_transient_error = True
                 logger.debug(f"Groq Whisper exception: {e}")
 
         # Tier 2: Google Gemini Multimodal Audio (Fallback, ultra-accurate Hindi/Hinglish/English)
         gemini_key = self._get_gemini_key()
         if gemini_key:
             b64_audio = base64.b64encode(wav_data).decode("utf-8")
-            url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent"
             headers = {"Content-Type": "application/json", "x-goog-api-key": gemini_key}
             prompt = (
                 "You are an expert audio transcription system specializing in Indian speech and multilingual meetings. "
-                "Transcribe the spoken audio verbatim in its original language (Hindi, Hinglish, Marathi, Bengali, Tamil, Telugu, Gujarati, Punjabi, or Indian English). "
+                "Transcribe the spoken audio verbatim in natural Romanized Hinglish or Indian English (or original Hindi/regional speech if purely regional). "
                 "Output ONLY the transcribed words. Do not add timestamps (e.g. 00:00), speaker tags, commentary, or non-speech labels like <noise> or [silence]. "
                 "If no human speech is spoken, output an empty response."
             )
@@ -1424,52 +1406,56 @@ class MeetingCog(commands.Cog, name="Meeting"):
                 "contents": [{
                     "parts": [
                         {"inline_data": {"mime_type": "audio/wav", "data": b64_audio}},
-                        {"text": prompt}
+                        {"text": prompt},
                     ]
                 }],
                 "generationConfig": {"temperature": 0.0},
             }
 
-            try:
-                async with aiohttp.ClientSession() as session:
-                    async with session.post(
-                        url,
-                        headers=headers,
-                        json=payload,
-                        timeout=aiohttp.ClientTimeout(total=15.0),
-                    ) as resp:
-                        if resp.status == 200:
-                            g_data = await resp.json()
-                            candidates = g_data.get("candidates") or []
-                            if candidates:
-                                content = candidates[0].get("content") or {}
-                                parts = content.get("parts") or []
-                                if parts:
-                                    g_text = parts[0].get("text", "").strip()
-                                    clean_text = (
-                                        g_text.replace("<noise>", "")
-                                        .replace("00:00", "")
-                                        .replace("[silence]", "")
-                                        .replace("[blank_audio]", "")
-                                        .replace("EMPTY", "")
-                                        .strip()
-                                    )
-                                    if clean_text and len(clean_text) >= 2 and not self._is_phantom_speech(clean_text):
-                                        self._last_transcribe_diag = "Transcribed by Gemini"
-                                        return clean_text
-                                    else:
+            async with aiohttp.ClientSession() as session:
+                for g_model in GEMINI_AUDIO_MODELS:
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent"
+                    try:
+                        async with session.post(
+                            url,
+                            headers=headers,
+                            json=payload,
+                            timeout=aiohttp.ClientTimeout(total=18.0),
+                        ) as resp:
+                            if resp.status == 200:
+                                g_data = await resp.json()
+                                candidates = g_data.get("candidates") or []
+                                if candidates:
+                                    content = candidates[0].get("content") or {}
+                                    parts = content.get("parts") or []
+                                    if parts:
+                                        g_text = parts[0].get("text", "").strip()
+                                        clean_text = (
+                                            g_text.replace("<noise>", "")
+                                            .replace("00:00", "")
+                                            .replace("[silence]", "")
+                                            .replace("[blank_audio]", "")
+                                            .replace("EMPTY", "")
+                                            .strip()
+                                        )
+                                        if clean_text and len(clean_text) >= 2 and not self._is_phantom_speech(clean_text):
+                                            self._last_transcribe_diag = f"Transcribed by Gemini ({g_model})"
+                                            return clean_text, False
                                         self._last_transcribe_diag = "Gemini: inaudible speech"
-                                else:
+                                        return "", False
                                     self._last_transcribe_diag = "Gemini: no speech detected in audio"
+                                else:
+                                    self._last_transcribe_diag = "Gemini: empty response"
                             else:
-                                self._last_transcribe_diag = "Gemini: empty response"
-                        else:
-                            err_txt = await resp.text()
-                            self._last_transcribe_diag = f"Gemini HTTP {resp.status}"
-                            logger.debug(f"Gemini HTTP {resp.status}: {err_txt[:150]}")
-            except Exception as e:
-                self._last_transcribe_diag = f"Gemini timeout/error: {e}"
-                logger.debug(f"Gemini transcription failed: {e}")
+                                err_txt = (await resp.text())[:150]
+                                if resp.status in (429, 500, 502, 503, 504):
+                                    had_transient_error = True
+                                self._last_transcribe_diag = f"Gemini HTTP {resp.status}"
+                                logger.debug(f"Gemini ({g_model}) HTTP {resp.status}: {err_txt}")
+                    except Exception as e:
+                        had_transient_error = True
+                        self._last_transcribe_diag = f"Gemini timeout/error: {e}"
+                        logger.debug(f"Gemini ({g_model}) transcription failed: {e}")
 
         # Tier 3: Google Speech Recognition (Free fallback, specialized for Indian dialects)
         if SPEECH_RECOGNITION_AVAILABLE and sr is not None:
@@ -1481,7 +1467,6 @@ class MeetingCog(commands.Cog, name="Meeting"):
                     recognizer.pause_threshold = 0.5
                     with sr.AudioFile(io.BytesIO(wav_data)) as source:
                         audio = recognizer.record(source)
-                    # Try hi-IN, en-IN, mr-IN in sequence
                     for lang in ["hi-IN", "en-IN", "mr-IN"]:
                         try:
                             res = recognizer.recognize_google(audio, language=lang)
@@ -1496,10 +1481,11 @@ class MeetingCog(commands.Cog, name="Meeting"):
                 sr_result = await asyncio.to_thread(_run_google_sr)
                 if sr_result and not self._is_phantom_speech(sr_result):
                     self._last_transcribe_diag = "Transcribed by Google SR"
-                    return sr_result
-                elif not getattr(self, "_last_transcribe_diag", None):
+                    return sr_result, False
+                if not getattr(self, "_last_transcribe_diag", None):
                     self._last_transcribe_diag = "Google SR: inaudible speech"
             except Exception as e:
+                had_transient_error = True
                 self._last_transcribe_diag = f"Google SR error: {e}"
                 logger.debug(f"Notice from Google Speech Recognition: {e}")
 
@@ -1518,11 +1504,16 @@ class MeetingCog(commands.Cog, name="Meeting"):
 
                 whisper_text = await asyncio.to_thread(_run_faster_whisper)
                 if whisper_text and len(whisper_text) >= 2 and not self._is_phantom_speech(whisper_text):
-                    return whisper_text
+                    return whisper_text, False
             except Exception as e:
                 logger.debug(f"faster-whisper transcription error: {e}")
 
-        return ""
+        return "", had_transient_error
+
+    async def _transcribe_audio(self, wav_io: io.BytesIO) -> str:
+        """Transcribe a WAV audio buffer and return clean text (empty string if silent/failed)."""
+        text, _ = await self._transcribe_audio_with_status(wav_io)
+        return text
 
     async def _generate_meeting_intelligence(
         self,
@@ -1531,232 +1522,21 @@ class MeetingCog(commands.Cog, name="Meeting"):
         host_name: str = "",
         all_speakers: list[str] | None = None,
     ) -> dict[str, str]:
-        """
-        Synthesize meeting transcript into a structured executive report via LLM (Groq / Gemini).
-        Returns dictionary containing summary, decisions, action_items, and topics.
-        """
-        if not full_transcript or len(full_transcript.strip()) < 4:
-            return {
-                "summary": "Meeting concluded without substantive discussion.",
-                "decisions": "• No major decisions recorded.",
-                "action_items": "• No pending action items.",
-                "topics": "General VC",
-            }
-
-        lines_count = len([line for line in full_transcript.strip().splitlines() if line.strip()])
-        duration_minutes = max(1, duration_seconds // 60)
-
-        speakers_list = [s for s in (all_speakers or []) if s.strip()]
-        if host_name and host_name not in speakers_list:
-            all_known = [f"{host_name} (Host)"] + speakers_list
-        else:
-            all_known = speakers_list or [host_name or "Participants"]
-        speakers_str = ", ".join(all_known)
-        host_display = host_name or "Meeting Host"
-
-        if duration_seconds < 180 or lines_count < 8:
-            depth_instruction = (
-                "- Provide a thorough, cohesive 2-paragraph Executive Summary in natural Hinglish/English.\n"
-                f"- Detail how the meeting opened / was initiated by {host_display}, the exact topics raised, and what each participant said.\n"
-                "- Capture all agreements reached and tasks assigned without dismissing any participant."
-            )
-        elif duration_seconds >= 900:
-            depth_instruction = (
-                f"- This was an extensive {duration_minutes}-minute in-depth meeting.\n"
-                "- Provide a rich, multi-paragraph Executive Narrative (3 to 4 comprehensive, detailed paragraphs) covering the background, main discussions, individual viewpoints of EVERY participant, and final resolutions.\n"
-                f"- Explain the opening context framed by {host_display}, followed by each speaker's proposals, concerns, and counter-points.\n"
-                "- Detail all key decisions with full rationale (WHAT was agreed, WHY, and WHO supported it).\n"
-                "- Detail all action items with clear assignees (@Member), tasks, and priority tags."
-            )
-        else:
-            depth_instruction = (
-                "- Provide a thorough, cohesive 3-paragraph Executive Summary explaining the background, discussions, and outcomes.\n"
-                f"- Clearly attribute who raised which points or proposals across ALL participants (including {host_display}).\n"
-                "- List key decisions with context and rationale.\n"
-                "- List clear action items with assigned members and priority."
-            )
-
-        # Smart context window budgeting for marathon sessions (1hr - 5hr+)
-        # Gemini has 1M token context window (~4M chars); Groq has 128k tokens (~500k chars).
-        # We cap at 350,000 chars. If transcript exceeds 350k chars, preserve opening + all milestones + concluding decisions!
-        if len(full_transcript) > 350000:
-            half_budget = 160000
-            head_part = full_transcript[:half_budget]
-            tail_part = full_transcript[-half_budget:]
-            feed_transcript = (
-                f"{head_part}\n\n"
-                f"... [Note: Middle dialogue summarized in meeting milestones above] ...\n\n"
-                f"{tail_part}"
-            )
-        else:
-            feed_transcript = full_transcript
-
-        prompt = (
-            "You are the Lead Meeting Intelligence Architect for Kyro Discord Bot.\n"
-            "Analyze the following conversation transcript from a Discord voice meeting.\n"
-            "The conversation may be in Hindi, Hinglish (Hindi + English mixed), Indian English, or regional languages.\n\n"
-            f"MEETING ATTENDEES & PARTICIPANTS:\n"
-            f"- Meeting Host / Starter: {host_display}\n"
-            f"- Active Speakers in Call: {speakers_str}\n\n"
-            "CRITICAL INSTRUCTIONS FOR EXECUTIVE BRIEFING & TRANSCRIPT ANALYSIS:\n"
-            "1. COMPLETE SPEAKER INCLUSION (ZERO OMISSIONS):\n"
-            f"   - EVERY single participant listed in Active Speakers (especially the Meeting Starter '{host_display}') MUST be explicitly mentioned and represented in the Executive Summary narrative.\n"
-            "   - Explain what each person spoke about, initiated, asked, suggested, or agreed to. Do NOT allow a single speaker to monopolize the summary while omitting others.\n"
-            f"   - Even if {host_display} or any speaker spoke briefly (e.g. framing the meeting, checking audio, asking a question, or giving final consent), their presence and role MUST be highlighted in the briefing narrative.\n\n"
-            "2. DEEP & THOROUGH NARRATIVE (NO SHORT OR SHALLOW SUMMARIES):\n"
-            "   - The Executive Summary must be an extensive, detailed multi-paragraph briefing (3 to 4 comprehensive paragraphs for regular meetings; 2 rich paragraphs for brief calls).\n"
-            "   - Detail the full context: what sparked the meeting, the individual viewpoints/proposals raised by each speaker, alternatives weighed, questions asked, and the consensus reached.\n"
-            "   - Connect the discussion naturally across paragraphs without leaving out important context.\n\n"
-            "3. STRICT FACTUAL ACCURACY & ZERO HALLUCINATION:\n"
-            "   - Ground every statement strictly in the actual words spoken in the transcript.\n"
-            "   - NEVER fabricate, imagine, or assume topics, imaginary projects, corporate buzzwords, tasks, or agreements that were NOT spoken by the participants.\n"
-            "   - Filter out any ASR artifacts or phantom speech (e.g. 'thank you for watching', 'subscribe', or looping phrase glitches) - only analyze real human dialogue.\n"
-            "   - If the call is an informal hangout or casual discussion, accurately capture what participants actually talked about (e.g. server updates, gaming, bot features, banter) rather than inventing a 'gratitude loop' or 'mutual appreciation ceremony'.\n\n"
-            "4. NATURAL TONE & LANGUAGE:\n"
-            f"   - Write in natural, polite conversational Hinglish/English (e.g., '{host_display} ne meeting start karte hue poochha...', 'Rohit ne highlight kiya...').\n"
-            "   - Perfectly mirror the actual dialogue's vibe without stiff corporate robot speak.\n\n"
-            "5. DECISIONS & ACTION ITEMS:\n"
-            "   - Decisions: Bullet points detailing WHAT was decided, WHY, and WHO backed it.\n"
-            "   - Action Items: Bullet points assigning tasks to specific participants with mentions: '• @Member: Specific task or deliverable [High/Medium/Low Priority]'. If no explicit tasks were taken, write '• No formal tasks assigned.'\n\n"
-            f"{depth_instruction}\n\n"
-            "Respond STRICTLY in valid JSON matching this schema:\n"
-            "{\n"
-            '  "summary": "Cohesive, rich, multi-paragraph narrative in natural Hinglish/English covering every speaker including the host.",\n'
-            '  "decisions": "Bullet points of key decisions with context and rationale (e.g. • Antinuke queue lock optimize hoga: Rate-limit delay khatam karne ke liye).",\n'
-            '  "action_items": "Bullet points of tasks with member mentions (e.g. • @Kabir: Antinuke queue lock optimize karega aaj raat tak [High Priority]).",\n'
-            '  "topics": "3-5 key topics separated by commas (e.g. Antinuke Fixes, Music System, Meeting Summary Upgrade)"\n'
-            "}\n\n"
-            f"Transcript:\n{feed_transcript}"
+        """Synthesize meeting transcript into a structured executive report via Gemini / Groq."""
+        return await synthesize_meeting_intelligence(
+            full_transcript,
+            duration_seconds=duration_seconds,
+            host_name=host_name,
+            all_speakers=all_speakers,
+            gemini_key=self._get_gemini_key(),
+            groq_key=os.getenv("GROQ_API_KEY", "").strip(),
         )
-
-        def _parse_and_norm(raw_json_str: str) -> Optional[dict[str, str]]:
-            try:
-                raw = raw_json_str.strip()
-                if "```json" in raw:
-                    raw = raw.split("```json")[1].split("```")[0].strip()
-                elif "```" in raw:
-                    raw = raw.split("```")[1].split("```")[0].strip()
-                parsed = json.loads(raw)
-
-                def _norm_field(key: str, default: str) -> str:
-                    val = parsed.get(key)
-                    if isinstance(val, list):
-                        items: list[str] = []
-                        for item in val:
-                            if isinstance(item, dict):
-                                person = item.get("person") or item.get("name") or item.get("member") or ""
-                                task = item.get("task") or item.get("action") or item.get("description") or str(item)
-                                priority = item.get("priority", "")
-                                prio_str = f" [{priority}]" if priority else ""
-                                if person:
-                                    items.append(f"• @{person}: {task}{prio_str}")
-                                else:
-                                    items.append(f"• {task}{prio_str}")
-                            elif str(item).strip():
-                                clean = str(item).lstrip("•- ")
-                                items.append(f"• {clean}")
-                        return "\n".join(items) if items else default
-                    elif isinstance(val, str) and val.strip():
-                        return val.strip()
-                    return default
-
-                return {
-                    "summary": _norm_field("summary", "Summary synthesized successfully."),
-                    "decisions": _norm_field("decisions", "• No explicit decisions recorded."),
-                    "action_items": _norm_field("action_items", "• No pending action items."),
-                    "topics": _norm_field("topics", "General discussion"),
-                }
-            except Exception:
-                return None
-
-        # --- Tier 1: Google Gemini Generative AI (Supreme Multilingual & Hinglish Intelligence) ---
-        api_key = self._get_gemini_key()
-        if api_key:
-            gemini_payload = {
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.38},
-            }
-            gemini_headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
-            gemini_models = ["gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
-            for m in gemini_models:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
-                try:
-                    async with aiohttp.ClientSession() as session:
-                        async with session.post(
-                            url,
-                            json=gemini_payload,
-                            headers=gemini_headers,
-                            timeout=aiohttp.ClientTimeout(total=25.0),
-                        ) as resp:
-                            if resp.status == 200:
-                                g_data = await resp.json()
-                                candidates = g_data.get("candidates") or []
-                                if candidates:
-                                    parts = candidates[0].get("content", {}).get("parts") or []
-                                    if parts:
-                                        raw_text = parts[0].get("text", "{}")
-                                        res = _parse_and_norm(raw_text)
-                                        if res:
-                                            logger.info(f"Meeting intelligence synthesized via Gemini ({m})")
-                                            return res
-                except Exception as e:
-                    logger.debug(f"Gemini intelligence ({m}) notice: {e}")
-
-        # --- Tier 2: High-Speed Groq LLM (Ultra-Fast Fallback) ---
-        groq_key = os.getenv("GROQ_API_KEY", "").strip()
-        if groq_key:
-            groq_models = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "gemma2-9b-it"]
-            for gm in groq_models:
-                try:
-                    payload = {
-                        "model": gm,
-                        "messages": [
-                            {
-                                "role": "system",
-                                "content": "You are a professional meeting intelligence engine. Output strictly valid JSON matching keys: summary, decisions, action_items, topics.",
-                            },
-                            {"role": "user", "content": prompt},
-                        ],
-                        "response_format": {"type": "json_object"},
-                        "temperature": 0.25,
-                    }
-                    headers = {
-                        "Content-Type": "application/json",
-                        "Authorization": f"Bearer {groq_key}",
-                        "User-Agent": "KyroMeetingAssistant/1.0",
-                    }
-                    async with aiohttp.ClientSession() as session:
-                        async with session.post(
-                            "https://api.groq.com/openai/v1/chat/completions",
-                            json=payload,
-                            headers=headers,
-                            timeout=aiohttp.ClientTimeout(total=20.0),
-                        ) as resp:
-                            if resp.status == 200:
-                                g_json = await resp.json()
-                                choices = g_json.get("choices") or []
-                                if choices:
-                                    content = choices[0].get("message", {}).get("content", "")
-                                    res = _parse_and_norm(content)
-                                    if res:
-                                        logger.info(f"Meeting intelligence synthesized via Groq ({gm})")
-                                        return res
-                except Exception as e:
-                    logger.debug(f"Groq intelligence ({gm}) notice: {e}")
-
-        return {
-            "summary": "Meeting concluded. Discussion transcribed.",
-            "decisions": "• Details preserved in session history.",
-            "action_items": "• Please review discussion notes.",
-            "topics": "Team Sync",
-        }
 
     # ------------------ REAL-TIME LIVE ROLLING TRANSCRIPTION ------------------
 
     async def _live_session_monitor(self, session: MeetingSession) -> None:
         """Background monitor: checks speaker pauses every 0.8s, dispatches live transcription
-        immediately on natural pauses (1.2s silence) or 25s continuous speech,
-        and manages rolling 10-minute mini-summaries for marathon meetings (1hr - 5hr+).
+        with capture-time timestamps, and manages rolling 10-minute mini-summaries.
         """
         session.last_rolling_summary_time = time.time()
         try:
@@ -1765,10 +1545,15 @@ class MeetingCog(commands.Cog, name="Meeting"):
 
                 # 1. Pop ready audio chunks from sink (paused >= 1.8s or reached 25s) with VAD energy check
                 ready_chunks = session.sink.pop_ready_speaker_chunks(max_chunk_duration=25.0, pause_threshold=1.8)
-                for uid, name, pcm_bytes in ready_chunks:
+                for uid, name, pcm_bytes, chunk_start in ready_chunks:
                     wav_io = MeetingAudioSink.pcm_to_normalized_wav(pcm_bytes)
                     if wav_io:
-                        task = asyncio.create_task(self._process_live_chunk(session, uid, name, wav_io))
+                        capture_ts = max(0.0, chunk_start - session.start_time)
+                        task = asyncio.create_task(
+                            self._process_live_chunk(
+                                session, uid, name, wav_io, capture_ts=capture_ts, pcm_bytes=pcm_bytes
+                            )
+                        )
                         session.pending_tasks.add(task)
                         task.add_done_callback(session.pending_tasks.discard)
 
@@ -1800,24 +1585,37 @@ class MeetingCog(commands.Cog, name="Meeting"):
                 now = time.time()
                 if now - session.last_rolling_summary_time >= 600.0:
                     session.last_rolling_summary_time = now
-                    asyncio.create_task(self._trigger_rolling_summary(session))
+                    rolling_task = asyncio.create_task(self._trigger_rolling_summary(session))
+                    session.pending_tasks.add(rolling_task)
+                    rolling_task.add_done_callback(session.pending_tasks.discard)
         except asyncio.CancelledError:
             logger.debug("Live session monitor task cancelled normally.")
         except Exception as e:
             logger.debug(f"Notice in live session monitor: {e}")
 
     async def _process_live_chunk(
-        self, session: MeetingSession, uid: Any, name: str, wav_io: io.BytesIO
+        self,
+        session: MeetingSession,
+        uid: Any,
+        name: str,
+        wav_io: io.BytesIO,
+        *,
+        capture_ts: Optional[float] = None,
+        pcm_bytes: Optional[bytes] = None,
     ) -> None:
-        """Transcribe an isolated live chunk via Groq Whisper (<200ms) with concurrency guard and append to timeline."""
+        """Transcribe an isolated live chunk with concurrency guard and record at capture timestamp."""
+        ts_offset = capture_ts if capture_ts is not None else max(0.0, time.time() - session.start_time)
         try:
             async with self._asr_sem:
-                text = await self._transcribe_audio(wav_io)
+                text, had_transient_error = await self._transcribe_audio_with_status(wav_io)
             if text and len(text.strip()) >= 2 and not self._is_phantom_speech(text):
-                timestamp = time.time() - session.start_time
-                session.transcript_timeline.append((timestamp, name, text.strip()))
-                logger.debug(f"Live transcribed [{name} at {int(timestamp)}s]: {text.strip()[:60]}")
+                session.transcript_timeline.append((ts_offset, name, text.strip()))
+                logger.debug(f"Live transcribed [{name} at {int(ts_offset)}s]: {text.strip()[:60]}")
+            elif had_transient_error and pcm_bytes and len(session.failed_chunks) < 20:
+                session.failed_chunks.append((ts_offset, uid, name, pcm_bytes))
         except Exception as e:
+            if pcm_bytes and len(session.failed_chunks) < 20:
+                session.failed_chunks.append((ts_offset, uid, name, pcm_bytes))
             logger.debug(f"Error in live chunk transcription: {e}")
         finally:
             try:
@@ -1831,21 +1629,21 @@ class MeetingCog(commands.Cog, name="Meeting"):
         if current_len - session.last_summarized_idx < 6:
             return
 
-        # Sort so far to maintain strict chronological order
+        # Snapshot slice before API call; only advance last_summarized_idx once synthesis succeeds
         session.transcript_timeline.sort(key=lambda x: x[0])
         new_items = session.transcript_timeline[session.last_summarized_idx:current_len]
-        session.last_summarized_idx = current_len
 
         recent_lines = [f"{s_name}: {s_txt}" for _, s_name, s_txt in new_items]
         recent_text = "\n".join(recent_lines)
         if not recent_text.strip():
+            session.last_summarized_idx = current_len
             return
 
         mins_elapsed = int((time.time() - session.start_time) // 60)
         prompt = (
-            f"You are the Meeting Intelligence Assistant for Kyro Discord Bot.\n"
-            f"Summarize the following conversation segment of a Discord voice meeting (around minute {mins_elapsed}) into 3-5 concise, informative bullet points.\n"
-            f"Capture key discussion points, context, and decisions in natural everyday Hinglish/English.\n\n"
+            "You are the Meeting Intelligence Assistant for Kyro Discord Bot.\n"
+            f"Summarize the following conversation segment of a Discord voice meeting (around minute {mins_elapsed}) into 3-5 concise, factual bullet points.\n"
+            "Capture key discussion points, speaker positions, and decisions in natural Romanized Hinglish/English without inventing details.\n\n"
             f"Transcript Segment:\n{recent_text[:25000]}"
         )
 
@@ -1854,47 +1652,47 @@ class MeetingCog(commands.Cog, name="Meeting"):
         # Tier 1: Google Gemini (Multilingual accuracy & context retention)
         gemini_key = self._get_gemini_key()
         if gemini_key:
-            try:
-                g_payload = {
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"temperature": 0.25},
-                }
-                g_url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent"
-                async with aiohttp.ClientSession() as aio_s:
-                    async with aio_s.post(
-                        g_url,
-                        headers={"Content-Type": "application/json", "x-goog-api-key": gemini_key},
-                        json=g_payload,
-                        timeout=aiohttp.ClientTimeout(total=20.0),
-                    ) as resp:
-                        if resp.status == 200:
-                            g_data = await resp.json()
-                            candidates = g_data.get("candidates") or []
-                            if candidates:
-                                parts = candidates[0].get("content", {}).get("parts") or []
-                                if parts:
-                                    summary_text = parts[0].get("text", "").strip()
-            except Exception as e:
-                logger.debug(f"Notice generating Gemini rolling mini-summary: {e}")
+            async with aiohttp.ClientSession() as aio_s:
+                for g_model in GEMINI_AUDIO_MODELS:
+                    try:
+                        g_payload = {
+                            "contents": [{"parts": [{"text": prompt}]}],
+                            "generationConfig": {"temperature": 0.2},
+                        }
+                        g_url = f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent"
+                        async with aio_s.post(
+                            g_url,
+                            headers={"Content-Type": "application/json", "x-goog-api-key": gemini_key},
+                            json=g_payload,
+                            timeout=aiohttp.ClientTimeout(total=20.0),
+                        ) as resp:
+                            if resp.status == 200:
+                                g_data = await resp.json()
+                                candidates = g_data.get("candidates") or []
+                                parts = candidates[0].get("content", {}).get("parts") or [] if candidates else []
+                                summary_text = parts[0].get("text", "").strip() if parts else ""
+                                if summary_text:
+                                    break
+                    except Exception as e:
+                        logger.debug(f"Notice generating Gemini rolling mini-summary ({g_model}): {e}")
 
         # Tier 2: Groq Fallback
         if not summary_text:
             groq_key = os.getenv("GROQ_API_KEY", "").strip()
             if groq_key:
-                groq_models = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "gemma2-9b-it"]
-                for gm in groq_models:
-                    try:
-                        payload = {
-                            "model": gm,
-                            "messages": [{"role": "user", "content": prompt}],
-                            "temperature": 0.25,
-                        }
-                        headers = {
-                            "Content-Type": "application/json",
-                            "Authorization": f"Bearer {groq_key}",
-                            "User-Agent": "KyroMeetingAssistant/1.0",
-                        }
-                        async with aiohttp.ClientSession() as aio_s:
+                async with aiohttp.ClientSession() as aio_s:
+                    for gm in GROQ_INTELLIGENCE_MODELS:
+                        try:
+                            payload = {
+                                "model": gm,
+                                "messages": [{"role": "user", "content": prompt}],
+                                "temperature": 0.2,
+                            }
+                            headers = {
+                                "Content-Type": "application/json",
+                                "Authorization": f"Bearer {groq_key}",
+                                "User-Agent": "KyroMeetingAssistant/1.0",
+                            }
                             async with aio_s.post(
                                 "https://api.groq.com/openai/v1/chat/completions",
                                 json=payload,
@@ -1908,10 +1706,11 @@ class MeetingCog(commands.Cog, name="Meeting"):
                                         summary_text = choices[0].get("message", {}).get("content", "").strip()
                                         if summary_text:
                                             break
-                    except Exception as e:
-                        logger.debug(f"Notice generating rolling mini-summary ({gm}): {e}")
+                        except Exception as e:
+                            logger.debug(f"Notice generating rolling mini-summary ({gm}): {e}")
 
         if summary_text:
+            session.last_summarized_idx = current_len
             session.rolling_summaries.append(f"**Phase (~{mins_elapsed}m):**\n{summary_text}")
             logger.info(f"Guild {session.guild_id}: Generated rolling 10-minute mini-summary at ~{mins_elapsed}m.")
 
@@ -1972,29 +1771,46 @@ class MeetingCog(commands.Cog, name="Meeting"):
 
         # Flush any remaining audio chunks from sink
         remaining = sink.flush_all_remaining_chunks()
-        for uid, name, pcm_bytes in remaining:
+        for uid, name, pcm_bytes, chunk_start in remaining:
             wav_io = MeetingAudioSink.pcm_to_normalized_wav(pcm_bytes)
             if wav_io:
-                t = asyncio.create_task(self._process_live_chunk(session, uid, name, wav_io))
+                capture_ts = max(0.0, chunk_start - session.start_time)
+                t = asyncio.create_task(
+                    self._process_live_chunk(session, uid, name, wav_io, capture_ts=capture_ts, pcm_bytes=pcm_bytes)
+                )
                 session.pending_tasks.add(t)
+                t.add_done_callback(session.pending_tasks.discard)
 
-        # Await pending live transcription tasks (robust 10s timeout to capture final words)
+        # Await pending live transcription tasks (25s timeout to capture final words)
         tasks_to_wait = [t for t in list(session.pending_tasks) if not t.done()]
         if tasks_to_wait:
             try:
-                await asyncio.wait(tasks_to_wait, timeout=10.0)
+                await asyncio.wait(tasks_to_wait, timeout=25.0)
             except Exception as wait_err:
                 logger.debug(f"Pending tasks wait notice: {wait_err}")
 
-        speaker_transcripts: list[tuple[str, str]] = []
+        # Retry chunks that failed due to transient ASR API errors/rate limits
+        if session.failed_chunks:
+            retry_batch = list(session.failed_chunks[:6])
+            session.failed_chunks.clear()
 
-        # 1. Primary path: group speech from live rolling timeline
-        if session.transcript_timeline:
-            unique_speakers = list(dict.fromkeys(s_name for _, s_name, _ in session.transcript_timeline))
-            for s_name in unique_speakers:
-                s_text = " ".join(txt for _, name, txt in session.transcript_timeline if name == s_name).strip()
-                if s_text and len(s_text) >= 2 and not self._is_phantom_speech(s_text):
-                    speaker_transcripts.append((s_name, s_text))
+            async def _retry_failed_chunk(ts_off: float, uid: Any, s_name: str, pcm_data: bytes) -> None:
+                wav_retry = MeetingAudioSink.pcm_to_normalized_wav(pcm_data)
+                if wav_retry:
+                    await self._process_live_chunk(session, uid, s_name, wav_retry, capture_ts=ts_off)
+
+            await asyncio.gather(
+                *[_retry_failed_chunk(ts_off, uid, s_name, pcm_data) for ts_off, uid, s_name, pcm_data in retry_batch],
+                return_exceptions=True,
+            )
+
+        # 1. Clean, sort chronologically, and coalesce adjacent speaker turns
+        coalesced_timeline = clean_and_coalesce_timeline(
+            session.transcript_timeline,
+            self._is_phantom_speech,
+            self._merge_overlapping_texts,
+        )
+        speaker_transcripts = build_speaker_transcripts(coalesced_timeline)
 
         # 2. Safety fallback: if live timeline had 0 results, fall back to buffer batch processing
         if not speaker_transcripts:
@@ -2011,12 +1827,25 @@ class MeetingCog(commands.Cog, name="Meeting"):
                 if not chunks:
                     continue
 
+                base_ts = max(0.0, sink.speaker_buffer_start.get(uid, session.start_time) - session.start_time)
                 chunk_results = await asyncio.gather(*[_transcribe_chunk_safe(ch) for ch in chunks], return_exceptions=True)
-                speaker_texts = [txt for txt in chunk_results if isinstance(txt, str) and txt.strip() and not self._is_phantom_speech(txt)]
+                speaker_texts: list[str] = []
+                for idx_c, txt in enumerate(chunk_results):
+                    if isinstance(txt, str) and txt.strip() and not self._is_phantom_speech(txt):
+                        clean_txt = txt.strip()
+                        speaker_texts.append(clean_txt)
+                        coalesced_timeline.append((base_ts + idx_c * 30.0, name, clean_txt))
 
                 full_speaker_text = " ".join(speaker_texts).strip()
                 if full_speaker_text and len(full_speaker_text) >= 2 and not self._is_phantom_speech(full_speaker_text):
                     speaker_transcripts.append((name, full_speaker_text))
+
+            if coalesced_timeline:
+                coalesced_timeline = clean_and_coalesce_timeline(
+                    coalesced_timeline,
+                    self._is_phantom_speech,
+                    self._merge_overlapping_texts,
+                )
 
         # Peak mic amplitude calculation (direct O(1) from live speaker_peaks with thread fallback)
         max_level = max(sink.speaker_peaks.values(), default=0)
@@ -2109,35 +1938,10 @@ class MeetingCog(commands.Cog, name="Meeting"):
         host_name = host_member.display_name if host_member else f"User-{session.host_id}"
         all_speakers = [s[0] for s in speaker_transcripts]
 
-        # 1. Sort timeline strictly by audio timestamp (guarantees 100% chronological dialogue order)
-        session.transcript_timeline.sort(key=lambda x: x[0])
+        # 1. Build formatted chronological dialogue lines [MM:SS] Speaker: Text
+        chronological_transcript = format_chronological_transcript(coalesced_timeline)
 
-        # Filter out phantom speech and empty turns
-        filtered_timeline: list[tuple[float, str, str]] = []
-        for t_stamp, s_name, s_txt in session.transcript_timeline:
-            clean = s_txt.strip()
-            if clean and not self._is_phantom_speech(clean):
-                filtered_timeline.append((t_stamp, s_name, clean))
-
-        # Coalesce consecutive speech turns from the same speaker within 4 seconds into a single cohesive turn without duplicating overlapping words
-        coalesced_timeline: list[tuple[float, str, str]] = []
-        for t_stamp, s_name, s_txt in filtered_timeline:
-            if coalesced_timeline and coalesced_timeline[-1][1] == s_name and (t_stamp - coalesced_timeline[-1][0]) <= 4.0:
-                prev_t, prev_name, prev_txt = coalesced_timeline[-1]
-                merged_txt = self._merge_overlapping_texts(prev_txt, s_txt)
-                coalesced_timeline[-1] = (prev_t, prev_name, merged_txt)
-            else:
-                coalesced_timeline.append((t_stamp, s_name, s_txt))
-
-        # 2. Build formatted chronological dialogue lines [MM:SS] Speaker: Text
-        chronological_lines: list[str] = []
-        for t_stamp, s_name, s_txt in coalesced_timeline:
-            mins = int(t_stamp // 60)
-            secs = int(t_stamp % 60)
-            chronological_lines.append(f"[{mins:02d}:{secs:02d}] {s_name}: {s_txt}")
-        chronological_transcript = "\n".join(chronological_lines)
-
-        # 3. Build comprehensive input for AI (Never drop the verbatim conversation!)
+        # 2. Build comprehensive input for AI (Never drop the verbatim conversation!)
         if session.rolling_summaries:
             milestones = "\n\n".join(session.rolling_summaries)
             combined_text = (
@@ -2149,7 +1953,7 @@ class MeetingCog(commands.Cog, name="Meeting"):
         else:
             combined_text = "\n".join([f"{name}: {text}" for name, text in speaker_transcripts])
 
-        # 4. Generate Deep Meeting Intelligence via Groq / Gemini
+        # 3. Generate Deep Meeting Intelligence via Gemini / Groq
         intel = await self._generate_meeting_intelligence(
             combined_text, duration_seconds=duration, host_name=host_name, all_speakers=all_speakers
         )
@@ -2179,26 +1983,38 @@ class MeetingCog(commands.Cog, name="Meeting"):
             arrow = self.bot.custom_emojis.get("white_arrow", "›")
             file_icon = self.bot.custom_emojis.get("icons_file", "📝")
 
-            container = KyroContainer(accent_color=None)
-            container.add_section(
-                content=(
-                    f"**Kyro Meeting Intelligence**\n"
-                    f"> Executive meeting briefing, strategic decisions & task matrix for **{vc_name}**."
-                )
-            )
-            container.add_separator(divider=True)
-
-            # Metadata section
             topics_line = f" — **Topics:** `{intel['topics']}`" if "topics" in enabled_modules and intel.get("topics") else ""
-            container.add_text(
+            header_txt = (
+                f"**Kyro Meeting Intelligence**\n"
+                f"> Executive meeting briefing, strategic decisions & task matrix for **{vc_name}**."
+            )
+            meta_txt = (
                 f"> {dot} **Room:** `{vc_name}` — **Duration:** `{duration_fmt}`\n"
                 f"> {dot} **Speakers ({len(speaker_transcripts)}):** `{', '.join(s[0] for s in speaker_transcripts[:8])}`{topics_line}"
             )
+            footer_txt = (
+                f"-# Recorded by Kyro Voice Intelligence • <t:{int(time.time())}:f>\n"
+                f"-# {file_icon} Full verbatim transcript is attached below."
+            )
+            fixed_chars = len(header_txt) + len(meta_txt) + len(footer_txt) + 140
+            fitted = fit_meeting_card_sections(
+                intel["summary"],
+                intel["decisions"],
+                intel["action_items"],
+                enabled_modules,
+                fixed_overhead=fixed_chars,
+                total_limit=3900,
+            )
+
+            container = KyroContainer(accent_color=None)
+            container.add_section(content=header_txt)
+            container.add_separator(divider=True)
+            container.add_text(meta_txt)
             container.add_separator(divider=True)
 
             # Summary section
             if "summary" in enabled_modules:
-                summary_raw = self._smart_truncate(intel["summary"].strip(), max_chars=3800)
+                summary_raw = fitted["summary"]
                 summary_paras = [p.strip() for p in summary_raw.split("\n\n") if p.strip()]
                 clean_paras = []
                 for p in summary_paras:
@@ -2214,26 +2030,21 @@ class MeetingCog(commands.Cog, name="Meeting"):
 
             # Decisions
             if "decisions" in enabled_modules:
-                decisions_clean = self._smart_truncate(intel["decisions"].strip(), max_chars=3800)
                 container.add_text(
                     f"**Key Decisions & Consensus:**\n"
-                    f"{decisions_clean}"
+                    f"{fitted['decisions']}"
                 )
                 container.add_separator(divider=True)
 
             # Action Items
             if "action_items" in enabled_modules:
-                actions_clean = self._smart_truncate(intel["action_items"].strip(), max_chars=3800)
                 container.add_text(
                     f"**Action Items & Ownership:**\n"
-                    f"{actions_clean}"
+                    f"{fitted['action_items']}"
                 )
                 container.add_separator(divider=True)
 
-            container.add_text(
-                f"-# Recorded by Kyro Voice Intelligence • <t:{int(time.time())}:f>\n"
-                f"-# {file_icon} Full verbatim transcript is attached below."
-            )
+            container.add_text(footer_txt)
 
             # Generate downloadable Markdown transcript document
             speaker_list_str = ", ".join(f"`{s[0]}`" for s in speaker_transcripts)
@@ -2273,11 +2084,25 @@ class MeetingCog(commands.Cog, name="Meeting"):
             except Exception as e:
                 logger.error(f"Error dispatching meeting container with file: {e}", exc_info=True)
                 try:
-                    await send_container_response(target_ch, container)
+                    compact_card = KyroContainer(accent_color=None)
+                    compact_card.add_section(content=header_txt)
+                    compact_card.add_separator(divider=True)
+                    compact_card.add_text(meta_txt)
+                    compact_card.add_separator(divider=True)
+                    compact_card.add_text(f"**Executive Briefing:**\n{arrow} {smart_truncate(intel['summary'], 1800)}")
+                    compact_card.add_separator(divider=True)
+                    compact_card.add_text(footer_txt)
                     file_bytes.seek(0)
-                    await target_ch.send(file=transcript_file)
+                    await send_container_response(
+                        target_ch, compact_card, file=discord.File(fp=file_bytes, filename=filename)
+                    )
                 except Exception as inner_e:
                     logger.error(f"Failed fallback dispatch: {inner_e}")
+                    try:
+                        file_bytes.seek(0)
+                        await target_ch.send(file=discord.File(fp=file_bytes, filename=filename))
+                    except Exception as file_err:
+                        logger.error(f"Failed transcript file fallback dispatch: {file_err}")
 
             # If command channel is different, leave a fleeting link notice
             if session.text_channel_id != target_ch.id:

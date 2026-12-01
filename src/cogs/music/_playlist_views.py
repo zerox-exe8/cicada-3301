@@ -191,7 +191,7 @@ async def execute_saved_playlist_playback(
         t = Track(
             title=row.get("title") or "Unknown Track",
             author=row.get("author") or "Official Artist",
-            url=row.get("url") or q,
+            url=row.get("url") or "",
             stream_url="",
             duration=int(row.get("duration") or 0),
             requester=user.display_name,
@@ -212,13 +212,19 @@ async def execute_saved_playlist_playback(
     if was_idle:
         await player.play_track(first_track)
 
+    safe_first_title = (first_track.title or "Unknown Track").replace("[", "(").replace("]", ")")
+    track_disp = (
+        f"[{safe_first_title}]({first_track.url})"
+        if first_track.url and first_track.url.startswith(("http://", "https://"))
+        else f"**{safe_first_title}**"
+    )
     container = KyroContainer(accent_color=None)
     status_title = "Now Playing" if was_idle else "Queued Playlist"
     mode_str = "Shuffle" if shuffle else "Sequential"
     container.add_section(
         content=(
             f"**{status_title}: `{pl_row['playlist_name']}`**\n"
-            f"> **Track:** [{first_track.title}]({first_track.url}) by `{first_track.author}`\n"
+            f"> **Track:** {track_disp} by `{first_track.author}`\n"
             f"> **Total Queued:** `{len(play_order)}` tracks • **Mode:** `{mode_str}`"
         )
     )
@@ -632,7 +638,8 @@ class PlaylistBrowseView(discord.ui.View):
         for i, t in enumerate(page_tracks, start=start_idx + 1):
             dur_str = format_duration(t["duration"] or 0)
             t_url = t.get("url")
-            link = f"[{t['title']}]({t_url})" if t_url and str(t_url).startswith("http") else f"`{t['title']}`"
+            safe_t_title = (t.get("title") or "Unknown Track").replace("[", "(").replace("]", ")")
+            link = f"[{safe_t_title}]({t_url})" if t_url and str(t_url).startswith("http") else f"`{safe_t_title}`"
             author = f" • {t['author']}" if t.get("author") and t.get("author") != "Official Artist" else ""
             lines.append(f"> `{i}.` {link}{author} • `{dur_str}`")
 
@@ -756,6 +763,7 @@ class PlaylistDeleteConfirmView(discord.ui.View):
         self.hub_view.add_item(self.hub_view.btn_play)
         self.hub_view.add_item(self.hub_view.btn_shuffle)
         self.hub_view.add_item(self.hub_view.btn_view)
+        self.hub_view.add_item(self.hub_view.btn_new)
         self.hub_view.add_item(self.hub_view.btn_delete)
         self.hub_view._update_button_states()
 

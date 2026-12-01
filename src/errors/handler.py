@@ -327,6 +327,9 @@ class ErrorHandler(commands.Cog):
     ) -> None:
         """Handle errors occurring during application / slash command execution."""
         error = getattr(error, "original", error)
+        if isinstance(error, discord.NotFound) and getattr(error, "code", None) == 10062:
+            logger.debug("Expired slash/autocomplete interaction (10062) ignored.")
+            return
 
         e_reg = getattr(self.bot, "custom_emojis", None)
         warn_icon = f"{e_reg.get('icons_warning', '')} " if e_reg else ""

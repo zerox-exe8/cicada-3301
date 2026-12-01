@@ -323,7 +323,7 @@ class Music(commands.Cog):
                 was_auto_paused = player._was_paused_for_empty_vc
                 # Cancel pending empty VC disconnect timer and auto-resume if it was paused for empty VC
                 player.cancel_empty_vc_timer(auto_resume=True)
-                if was_auto_paused:
+                if was_auto_paused and not player.is_paused:
                     if player.home_channel:
                         try:
                             container = KyroContainer(accent_color=None)
@@ -424,6 +424,52 @@ class Music(commands.Cog):
     # Prefix & Slash Commands
     # ==========================================
 
+    @staticmethod
+    async def _defer_interaction(ctx: CustomContext) -> None:
+        """Immediately acknowledge slash interactions to prevent Discord's 3-second 10062 timeout."""
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            try:
+                await ctx.interaction.response.defer()
+            except (discord.NotFound, discord.HTTPException) as defer_err:
+                logger.debug(f"Command defer notice: {defer_err}")
+
+    async def _playlist_name_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        """Fast TTL-cached playlist name suggestions for /playlist slash command."""
+        try:
+            cache = getattr(self, "_pl_ac_cache", None)
+            if cache is None:
+                cache = {}
+                self._pl_ac_cache = cache
+
+            uid = interaction.user.id
+            now = time.monotonic()
+            cached = cache.get(uid)
+            if cached and now - cached[0] < 60.0:
+                names = cached[1]
+            else:
+                db = getattr(self.bot, "db", None)
+                if not db or not getattr(db, "pool", None):
+                    return []
+                rows = await asyncio.wait_for(
+                    db.fetch_all(
+                        "SELECT playlist_name FROM user_playlists WHERE user_id = $1 ORDER BY created_at DESC LIMIT 25;",
+                        uid,
+                    ),
+                    timeout=1.5,
+                )
+                names = [str(r["playlist_name"]) for r in rows if r.get("playlist_name")]
+                if len(cache) >= 500:
+                    cache.pop(next(iter(cache)), None)
+                cache[uid] = (now, names)
+
+            q_low = (current or "").strip().lower()
+            matched = [n for n in names if not q_low or q_low in n.lower()]
+            return [app_commands.Choice(name=n[:100], value=n[:100]) for n in matched[:25]]
+        except Exception:
+            return []
+
     @commands.hybrid_command(
         name="join",
         aliases=["connect", "j"],
@@ -431,6 +477,7 @@ class Music(commands.Cog):
     )
     async def join(self, ctx: CustomContext) -> None:
         """Connect to voice channel with smart moving support."""
+        await self._defer_interaction(ctx)
         if not ctx.guild or not isinstance(ctx.author, discord.Member) or not ctx.author.voice or not ctx.author.voice.channel:
             container = KyroContainer(accent_color=None)
             container.add_text("**You must be in a voice channel to use this command.**")
@@ -505,11 +552,7 @@ class Music(commands.Cog):
     @app_commands.describe(query="Song title, artist name, Spotify or YouTube URL")
     async def play(self, ctx: CustomContext, *, query: Optional[str] = None) -> None:
         """Play high-fidelity music tracks in your voice channel."""
-        if ctx.interaction and not ctx.interaction.response.is_done():
-            try:
-                await ctx.interaction.response.defer()
-            except (discord.NotFound, discord.HTTPException) as defer_err:
-                logger.debug(f"Play command defer notice: {defer_err}")
+        await self._defer_interaction(ctx)
         await execute_play(self, ctx, query)
 
     @commands.hybrid_command(
@@ -518,6 +561,13 @@ class Music(commands.Cog):
         description="Toggle Smart Autoplay to play continuous radio based on played songs.",
     )
     @app_commands.describe(state="Action: on, off, or toggle")
+    @app_commands.choices(
+        state=[
+            app_commands.Choice(name="On", value="on"),
+            app_commands.Choice(name="Off", value="off"),
+            app_commands.Choice(name="Toggle", value="toggle"),
+        ]
+    )
     async def autoplay(self, ctx: CustomContext, state: Optional[str] = "") -> None:
         """Toggle Autoplay mode."""
         await execute_autoplay(self, ctx, state or "")
@@ -554,6 +604,7 @@ class Music(commands.Cog):
     )
     async def stop(self, ctx: CustomContext) -> None:
         """Stop music, clear queue and leave voice."""
+        await self._defer_interaction(ctx)
         await execute_stop(self, ctx)
 
     @commands.hybrid_command(
@@ -563,6 +614,7 @@ class Music(commands.Cog):
     )
     async def disconnect(self, ctx: CustomContext) -> None:
         """Disconnect Kyro from voice, clear queue, and stop music playback."""
+        await self._defer_interaction(ctx)
         await execute_stop(self, ctx)
 
     @commands.hybrid_command(
@@ -589,6 +641,13 @@ class Music(commands.Cog):
         description="Toggle loop mode between off, track, and entire queue.",
     )
     @app_commands.describe(mode="Loop mode: off, track, or queue")
+    @app_commands.choices(
+        mode=[
+            app_commands.Choice(name="Off", value="off"),
+            app_commands.Choice(name="Track", value="track"),
+            app_commands.Choice(name="Queue", value="queue"),
+        ]
+    )
     async def loop(self, ctx: CustomContext, mode: Optional[str] = None) -> None:
         """Toggle loop mode."""
         await execute_loop(self, ctx, mode)
@@ -613,9 +672,9 @@ class Music(commands.Cog):
     @commands.hybrid_command(
         name="volume",
         aliases=["vol"],
-        description="Adjust playback volume (0 to 200 percent).",
+        description="Adjust playback volume (0 to 150 percent).",
     )
-    @app_commands.describe(volume="Volume percentage from 0 to 200")
+    @app_commands.describe(volume="Volume percentage from 0 to 150")
     async def volume(self, ctx: CustomContext, volume: int = 100) -> None:
         """Adjust playback volume."""
         await execute_volume(self, ctx, volume)
@@ -627,6 +686,7 @@ class Music(commands.Cog):
     )
     async def like(self, ctx: CustomContext) -> None:
         """Save current song to Favorites playlist."""
+        await self._defer_interaction(ctx)
         await handle_like(ctx, self)
 
     @commands.hybrid_command(
@@ -637,6 +697,7 @@ class Music(commands.Cog):
     @app_commands.describe(query="Optional song title or track number to remove from Favorites")
     async def unlike(self, ctx: CustomContext, *, query: Optional[str] = None) -> None:
         """Remove a song from Favorites playlist."""
+        await self._defer_interaction(ctx)
         await handle_unlike(ctx, self, query=query)
 
     @commands.hybrid_command(
@@ -645,10 +706,24 @@ class Music(commands.Cog):
         description="Manage, play, view, and save custom song playlists.",
     )
     @app_commands.describe(
-        action="Action: create, add, play, view, delete, list",
-        name="Playlist name",
-        query="Optional song title or URL (if adding a specific song)",
+        action="Action: create, add, play, shuffle, view, removetrack, export, delete, list",
+        name="Playlist name (or external playlist URL when playing)",
+        query="Optional song title or URL (if adding/importing a song or playlist)",
     )
+    @app_commands.choices(
+        action=[
+            app_commands.Choice(name="List / Hub", value="list"),
+            app_commands.Choice(name="Play", value="play"),
+            app_commands.Choice(name="Shuffle Play", value="shuffle"),
+            app_commands.Choice(name="Create", value="create"),
+            app_commands.Choice(name="Add Song / Import URL", value="add"),
+            app_commands.Choice(name="View Songs", value="view"),
+            app_commands.Choice(name="Remove Track", value="removetrack"),
+            app_commands.Choice(name="Export", value="export"),
+            app_commands.Choice(name="Delete", value="delete"),
+        ]
+    )
+    @app_commands.autocomplete(name=_playlist_name_autocomplete)
     async def playlist(
         self,
         ctx: CustomContext,
@@ -658,8 +733,10 @@ class Music(commands.Cog):
         query: Optional[str] = None,
     ) -> None:
         """Manage custom user playlists."""
+        await self._defer_interaction(ctx)
+        if hasattr(self, "_pl_ac_cache") and action in ("create", "delete", "add", "import"):
+            self._pl_ac_cache.pop(ctx.author.id, None)
         await handle_playlist(ctx, self, action, name, query=query)
-
 
     @commands.hybrid_command(
         name="remove",
@@ -678,6 +755,7 @@ class Music(commands.Cog):
     @app_commands.describe(index="Track number to skip directly to")
     async def jump(self, ctx: CustomContext, index: int) -> None:
         """Skip directly to a track in queue."""
+        await self._defer_interaction(ctx)
         await execute_jump(self, ctx, index)
 
     @commands.hybrid_command(
@@ -688,6 +766,7 @@ class Music(commands.Cog):
     @commands.has_permissions(manage_guild=True)
     async def stay_247(self, ctx: CustomContext) -> None:
         """Toggle 24/7 voice stay mode."""
+        await self._defer_interaction(ctx)
         await execute_stay(self, ctx)
 
     # ── Universal Music Cog Error Shield ──

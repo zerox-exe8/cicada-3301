@@ -7,7 +7,7 @@ services:
     plan: free
     envVars:
       - key: PYTHON_VERSION
-        value: 3.11.9
+        value: 3.13.3
       - key: DISCORD_TOKEN
         sync: false
       - key: DATABASE_URL

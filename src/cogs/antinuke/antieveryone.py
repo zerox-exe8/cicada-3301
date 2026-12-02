@@ -53,7 +53,7 @@ class AntiEveryoneCog(commands.Cog):
         )
 
         # If perpetrator is identified and is 100% immune (e.g. Server Owner):
-        if perpetrator and self.bot.antinuke_mgr.is_immune(guild, perpetrator.id, "everyone" if is_everyone else "role"):
+        if perpetrator and self.bot.antinuke_mgr.is_immune(guild, perpetrator.id, "everyone" if is_everyone else "role_update"):
             return
 
         # Immediate disarm of dangerous permissions

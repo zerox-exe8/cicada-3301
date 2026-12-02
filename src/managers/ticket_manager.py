@@ -178,7 +178,7 @@ class TicketManager:
                 self._active_tickets_cache[channel_id]["claimed_by"] = claimed_by
         else:
             fresh = await self.repo.get_ticket(channel_id)
-            if fresh:
+            if fresh and fresh.get("status") == "open":
                 self._active_tickets_cache[channel_id] = fresh
             else:
                 self._active_tickets_cache.pop(channel_id, None)

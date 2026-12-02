@@ -9,8 +9,6 @@ from typing import TYPE_CHECKING, Any, Optional
 import discord
 from discord.ext import tasks
 
-from src.utils.containers import KyroContainer
-
 if TYPE_CHECKING:
     from src.core.bot import KyroBot
 
@@ -43,7 +41,7 @@ class SecurityAgent:
 
         # Rapid Raid Tracker: guild_id -> list[timestamps]
         self._guild_destructive_triggers: dict[int, list[float]] = {}
-        self._active_lockdowns: set[int] = set()
+        self._active_lockdowns: dict[int, float] = {}
 
         # Telemetry Metrics
         self._metrics: dict[str, int] = {
@@ -103,8 +101,8 @@ class SecurityAgent:
 
         lock = self.get_actor_lock(guild_id, offender_id)
         async with lock:
-            # Re-check inside lock
-            if now - self._punished_actors_ttl.get(actor_key, 0.0) < 12.0:
+            # Re-check inside lock with fresh timestamp
+            if time.time() - self._punished_actors_ttl.get(actor_key, 0.0) < 12.0:
                 self._metrics["duplicate_events_dropped"] += 1
                 return "Already Neutralized"
 
@@ -206,8 +204,15 @@ class SecurityAgent:
         valid = [t for t in history if now - t <= 5.0]
         self._guild_destructive_triggers[guild_id] = valid
 
-        if len(valid) >= 4 and guild_id not in self._active_lockdowns:
-            self._active_lockdowns.add(guild_id)
+        antinuke_mgr = getattr(self.bot, "antinuke_mgr", None)
+        already_locked = (
+            guild_id in self._active_lockdowns and now - self._active_lockdowns[guild_id] < 300.0
+        ) or (antinuke_mgr.is_locked_down(guild_id) if antinuke_mgr else False)
+
+        if len(valid) >= 4 and not already_locked:
+            self._active_lockdowns[guild_id] = now
+            if antinuke_mgr and hasattr(antinuke_mgr, "_locked_guilds"):
+                antinuke_mgr._locked_guilds.add(guild_id)
             self._metrics["emergency_lockdowns"] += 1
             logger.critical(f"SecurityAgent: MASS ATTACK DETECTED in guild '{guild.name}' ({guild_id})! Engaging Emergency Lockdown...")
 
@@ -309,13 +314,16 @@ class SecurityAgent:
         for k in expired_audits:
             self._audit_cache.pop(k, None)
 
-        # 3. Clean rapid trigger histories
+        # 3. Clean rapid trigger histories & expired lockdown cooldowns
         for gid in list(self._guild_destructive_triggers.keys()):
             valid = [t for t in self._guild_destructive_triggers[gid] if now - t <= 60.0]
             if valid:
                 self._guild_destructive_triggers[gid] = valid
             else:
                 self._guild_destructive_triggers.pop(gid, None)
+
+        for gid in [g for g, ts in self._active_lockdowns.items() if now - ts > 600.0]:
+            self._active_lockdowns.pop(gid, None)
 
         # Yield event loop
         await asyncio.sleep(0)

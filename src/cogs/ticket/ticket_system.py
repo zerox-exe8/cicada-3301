@@ -566,7 +566,7 @@ class TicketSetupWizard(discord.ui.View):
         elif hasattr(msg_data, "id"):
             msg_id = int(msg_data.id)
 
-        # Update message_id in database
+        # Update message_id in database, or rollback orphan DB panel row if dispatch failed
         if msg_id:
             await self.bot.ticket_mgr.create_panel(
                 guild_id=interaction.guild.id,
@@ -581,6 +581,14 @@ class TicketSetupWizard(discord.ui.View):
                 button_label=self.button_label,
                 created_by=interaction.user.id,
             )
+        else:
+            await self.bot.ticket_mgr.delete_panel(interaction.guild.id, panel_name)
+            err_card = KyroContainer(accent_color=15548997)
+            err_card.add_section(
+                content="**Panel Deploy Failed**\n> Could not post panel message in target channel; database record was rolled back."
+            )
+            await edit_container_response(interaction, err_card, view=None)
+            return
 
         # Success confirmation on dashboard
         arrow = self.bot.custom_emojis.get("icons_rightarrow", self.bot.custom_emojis.get("icons_arrow", "›"))
@@ -609,6 +617,8 @@ class TicketSystem(commands.Cog):
 
     def __init__(self, bot: KyroBot) -> None:
         self.bot = bot
+        self._open_locks: dict[tuple[int, int], asyncio.Lock] = {}
+        self._closing_channels: set[int] = set()
         # Register persistent inside-ticket view
         self.bot.add_view(TicketInsideControlsView(self))
 
@@ -639,24 +649,37 @@ class TicketSystem(commands.Cog):
             await send_container_response(interaction, container, ephemeral=True)
             return
 
-        # Check existing active ticket for user (Max 1 active ticket per panel/guild)
-        existing = await self.bot.ticket_mgr.get_active_ticket_for_user(interaction.guild.id, interaction.user.id, panel_id=panel_id)
-        if existing:
-            ch_id = existing.get("channel_id")
-            ch_obj = interaction.guild.get_channel(ch_id) if ch_id else None
-            if ch_obj:
-                container = KyroContainer()
-                container.add_section(
-                    content=f"**Ticket Limit Reached**\n> You already have an open ticket in {ch_obj.mention}."
-                )
-                await send_container_response(interaction, container, ephemeral=True)
-                return
-            else:
-                # Ghost ticket (channel was deleted from Discord), auto-close in database
-                if ch_id:
-                    await self.bot.ticket_mgr.close_ticket(ch_id, self.bot.user.id if self.bot.user else 0)
+        lock_key = (interaction.guild.id, interaction.user.id)
+        if lock_key not in self._open_locks:
+            self._open_locks[lock_key] = asyncio.Lock()
 
-        await interaction.response.defer(ephemeral=True)
+        async with self._open_locks[lock_key]:
+            # Check existing active ticket for user (Max 1 active ticket per panel/guild)
+            existing = await self.bot.ticket_mgr.get_active_ticket_for_user(interaction.guild.id, interaction.user.id, panel_id=panel_id)
+            if existing:
+                ch_id = existing.get("channel_id")
+                ch_obj = interaction.guild.get_channel(ch_id) if ch_id else None
+                if ch_obj:
+                    container = KyroContainer()
+                    container.add_section(
+                        content=f"**Ticket Limit Reached**\n> You already have an open ticket in {ch_obj.mention}."
+                    )
+                    await send_container_response(interaction, container, ephemeral=True)
+                    return
+                else:
+                    # Ghost ticket (channel was deleted from Discord), auto-close in database
+                    if ch_id:
+                        await self.bot.ticket_mgr.close_ticket(ch_id, self.bot.user.id if self.bot.user else 0)
+
+            await interaction.response.defer(ephemeral=True)
+            await self._create_ticket_channel(interaction, panel, panel_id)
+
+    async def _create_ticket_channel(
+        self,
+        interaction: discord.Interaction,
+        panel: dict[str, Any],
+        panel_id: int,
+    ) -> None:
 
         # Increment sequential ticket number
         ticket_num = await self.bot.ticket_mgr.get_next_ticket_number(interaction.guild.id)
@@ -787,11 +810,17 @@ class TicketSystem(commands.Cog):
         welcome_container.add_separator(divider=True)
         welcome_container.add_text("-# Use the buttons below to manage this ticket.")
 
+        ticket_allowed_mentions = (
+            discord.AllowedMentions(users=True, roles=[discord.Object(id=support_role_id)])
+            if support_role_id
+            else discord.AllowedMentions(users=True)
+        )
         await send_container_response(
             ticket_channel,
             welcome_container,
             view=TicketInsideControlsView(self),
             content=f"{interaction.user.mention} {f'<@&{support_role_id}>' if support_role_id else ''}",
+            allowed_mentions=ticket_allowed_mentions,
         )
 
         # Log ticket creation in log channel if configured
@@ -836,6 +865,23 @@ class TicketSystem(commands.Cog):
 
         if not guild or not isinstance(channel, (discord.TextChannel, discord.Thread)):
             return
+        if channel.id in self._closing_channels:
+            return
+        self._closing_channels.add(channel.id)
+        try:
+            await self._finalize_ticket_close(interaction_or_ctx, guild, channel, closer, ticket_data, reason)
+        finally:
+            self._closing_channels.discard(channel.id)
+
+    async def _finalize_ticket_close(
+        self,
+        interaction_or_ctx: discord.Interaction | CustomContext,
+        guild: discord.Guild,
+        channel: discord.TextChannel | discord.Thread,
+        closer: discord.Member | discord.User,
+        ticket_data: dict[str, Any],
+        reason: str,
+    ) -> None:
 
         closing_card = KyroContainer(accent_color=15548997)
         closing_card.add_section(
@@ -910,8 +956,12 @@ class TicketSystem(commands.Cog):
         description="Enterprise Ticket System management commands and interactive setup wizard.",
         fallback="hub",
     )
+    @commands.guild_only()
     async def ticket_group(self, ctx: CustomContext) -> None:
         """Ticket Hub Overview & Commands Guide."""
+        if not ctx.guild:
+            await ctx.send_error("Ticket commands can only be used inside a server.")
+            return
         prefix = self.bot.guild_mgr.get_prefix(ctx.guild.id)
         panels = await self.bot.ticket_mgr.list_panels(ctx.guild.id)
 
@@ -989,7 +1039,10 @@ class TicketSystem(commands.Cog):
             await ctx.send_warning("You have already claimed this ticket.")
             return
 
-        await self.bot.ticket_mgr.claim_ticket(ctx.channel.id, ctx.author.id)
+        claimed = await self.bot.ticket_mgr.claim_ticket(ctx.channel.id, ctx.author.id)
+        if not claimed:
+            await ctx.send_warning("This ticket is already claimed or closed.")
+            return
         c = KyroContainer()
         c.add_section(content=f"**Ticket Claimed**\n> {ctx.author.mention} is now handling this ticket.")
         await send_container_response(ctx, c)

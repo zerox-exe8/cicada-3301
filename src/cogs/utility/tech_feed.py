@@ -881,15 +881,13 @@ class TechFeedCog(commands.Cog):
             return
 
         self._is_dispatching = True
-        # Immediately record dispatch timestamp for all eligible guilds so no other loop or task can re-qualify
-        for g_id in eligible_guilds.keys():
-            await self.bot.tech_mgr.update_last_dispatch(g_id, now_ist)
-
         try:
             # harvest balanced batch of up to 10 top-signal items across all categories
             stories = await self.bot.tech_mgr.harvest_balanced_batch(target_total=10)
             if not stories:
                 return
+            for g_id in eligible_guilds.keys():
+                await self.bot.tech_mgr.update_last_dispatch(g_id, now_ist)
 
             dot = self.bot.custom_emojis.get("heart_dot", "•")
             today_str = now_ist.strftime("%Y-%m-%d")
@@ -912,9 +910,8 @@ class TechFeedCog(commands.Cog):
 
             # pre-flight health check: Verify candidate URLs live before broadcasting
             batch_to_send: list[TechStory] = []
-            connector = aiohttp.TCPConnector(ssl=False)
             timeout = aiohttp.ClientTimeout(total=4)
-            async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
                 for candidate in stories:
                     if len(batch_to_send) >= 10:
                         break

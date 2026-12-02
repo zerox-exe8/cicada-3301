@@ -126,12 +126,14 @@ class RoleAll(commands.Cog, name="Moderation-RoleAll"):
 
         # Target human members who don't already have the role and can be managed by the bot
         bot_top = ctx.guild.me.top_role
+        is_owner = ctx.author.id == ctx.guild.owner_id
         targets = [
             m for m in ctx.guild.members
             if not m.bot
             and target_role not in m.roles
             and m.id != ctx.guild.owner_id
             and m.top_role < bot_top
+            and (is_owner or m.top_role < ctx.author.top_role)
         ]
         await self._execute_mass_role(ctx, target_role, targets, action="add", scope_label="All Human Members")
 
@@ -180,11 +182,13 @@ class RoleAll(commands.Cog, name="Moderation-RoleAll"):
                 logger.debug(f"Guild chunking skipped/failed: {e}")
 
         bot_top = ctx.guild.me.top_role
+        is_owner = ctx.author.id == ctx.guild.owner_id
         targets = [
             m for m in ctx.guild.members
             if target_role in m.roles
             and m.id != ctx.guild.owner_id
             and m.top_role < bot_top
+            and (is_owner or m.top_role < ctx.author.top_role)
         ]
         await self._execute_mass_role(ctx, target_role, targets, action="remove", scope_label="Members with Role")
 

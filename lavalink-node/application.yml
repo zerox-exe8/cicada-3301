@@ -21,7 +21,7 @@ lavalink:
       snapshot: false
 
   server:
-    password: "${LAVALINK_PASSWORD}"
+    password: "${LAVALINK_PASSWORD:youshallnotpass}"
     sources:
       youtube: false
       soundcloud: true
@@ -31,10 +31,12 @@ lavalink:
       http: true
       local: false
 
-  plugins:
-    youtube:
-      enabled: true
-      allowSearch: true
+  # Native audio buffering & filters
+  lavalink:
+    plugins:
+      youtube:
+        enabled: true
+        allowSearch: true
 
 logging:
   level:

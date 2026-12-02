@@ -12,8 +12,6 @@ from typing import Any
 import discord
 from discord.ext import commands
 
-from src.core.config import Config
-
 logger = logging.getLogger("Kyro.Containers")
 
 
@@ -205,7 +203,7 @@ def build_container_payload(
 ) -> dict[str, Any]:
     """Generate the full Discord REST payload supporting single or multiple stacked containers with root-level controls."""
     if isinstance(container, list):
-        container_list = container
+        container_list = container or [KyroContainer()]
     else:
         container_list = [container]
 
@@ -311,6 +309,156 @@ def _prepare_multipart_form(
     return form
 
 
+async def _request_webhook_followup(
+    bot: Any,
+    app_id: Any,
+    token: str,
+    payload: dict[str, Any],
+    file_list: list[discord.File],
+) -> Any:
+    """Send an interaction followup via parameterized Discord webhook Route."""
+    route = discord.http.Route(
+        "POST",
+        "/webhooks/{webhook_id}/{webhook_token}",
+        webhook_id=app_id,
+        webhook_token=token,
+    )
+    if file_list:
+        form = _prepare_multipart_form(payload, file_list)
+        return await bot.http.request(route, form=form, files=file_list)
+    return await bot.http.request(route, json=payload)
+
+
+def _finalize_http_message(
+    bot_instance: Any,
+    msg_data: Any,
+    channel_id: Any,
+    channel_obj: Any,
+    view: discord.ui.View | None,
+) -> Any:
+    """Register view persistence and reconstruct discord.Message when possible."""
+    if view and isinstance(msg_data, dict) and "id" in msg_data:
+        msg_id = int(msg_data["id"])
+        if not getattr(view, "message_id", None):
+            setattr(view, "message_id", msg_id)
+        if not getattr(view, "channel_id", None) and channel_id:
+            setattr(view, "channel_id", channel_id)
+        state = getattr(bot_instance, "_connection", None) or getattr(bot_instance, "_state", None) or bot_instance
+        if hasattr(state, "store_view"):
+            state.store_view(view, msg_id)
+    if isinstance(msg_data, dict):
+        msg_data["_bot"] = bot_instance
+        msg_data["channel_id"] = channel_id
+        state = getattr(bot_instance, "_connection", bot_instance)
+        if hasattr(state, "create_message") and channel_obj:
+            try:
+                return state.create_message(channel=channel_obj, data=msg_data)
+            except Exception as cm_err:
+                logger.debug(f"create_message notice: {cm_err}")
+    return msg_data
+
+
+async def _dispatch_to_channel(
+    obj: Any,
+    container: KyroContainer | list[KyroContainer],
+    payload: dict[str, Any],
+    file_list: list[discord.File],
+    *,
+    view: discord.ui.View | None,
+    content: str | None,
+    allowed_mentions: discord.AllowedMentions | dict[str, Any] | None,
+) -> Any:
+    """Dispatch Components V2 payload directly to a channel/DM with standard embed fallback."""
+    if isinstance(obj, (discord.User, discord.Member)):
+        dm = await obj.create_dm()
+        channel_id = dm.id
+        bot_instance = getattr(obj, "_state", None)
+        http_client = getattr(bot_instance, "http", None)
+    elif isinstance(obj, discord.abc.GuildChannel) or (
+        isinstance(obj, discord.abc.Messageable) and hasattr(obj, "id") and not hasattr(obj, "channel")
+    ):
+        channel_id = obj.id
+        bot_instance = getattr(obj, "bot", getattr(obj, "_state", None))
+        http_client = getattr(bot_instance, "http", None) or getattr(getattr(obj, "_state", None), "http", None)
+    elif hasattr(obj, "channel") and obj.channel is not None:
+        channel_id = obj.channel.id
+        bot_instance = getattr(obj, "bot", getattr(obj, "client", getattr(obj, "_state", None)))
+        http_client = getattr(bot_instance, "http", None) or getattr(getattr(obj, "_state", None), "http", None)
+    else:
+        channel_id = int(obj)
+        bot_instance = getattr(obj, "bot", getattr(obj, "_state", None))
+        http_client = getattr(bot_instance, "http", None) or getattr(getattr(obj, "_state", None), "http", None)
+
+    channel_obj = getattr(obj, "channel", obj if isinstance(obj, discord.abc.Messageable) else None)
+    route = discord.http.Route("POST", "/channels/{channel_id}/messages", channel_id=channel_id)
+    try:
+        if file_list:
+            form = _prepare_multipart_form(payload, file_list)
+            msg_data = await http_client.request(route, form=form, files=file_list)
+        else:
+            msg_data = await http_client.request(route, json=payload)
+        return _finalize_http_message(bot_instance, msg_data, channel_id, channel_obj, view)
+    except discord.Forbidden:
+        raise
+    except discord.HTTPException as e:
+        if e.status == 429:
+            logger.error(f"Discord 429 Too Many Requests (Rate limit / Cloudflare): {e}")
+            raise
+        logger.warning(f"Raw Components V2 HTTP request failed ({e}), attempting standard send fallback...")
+        target_send = getattr(obj, "send", None) or getattr(getattr(obj, "channel", None), "send", None)
+        if not target_send:
+            raise
+        container_list = container if isinstance(container, list) else [container]
+        primary = container_list[0] if container_list else KyroContainer()
+        fallback_view = view
+        if fallback_view is None:
+            link_view = discord.ui.View(timeout=None)
+            has_buttons = False
+            for c in container_list:
+                for comp in c.components:
+                    if comp.get("type") == 1:
+                        for item in comp.get("components", []):
+                            if item.get("type") == 2 and item.get("style") == 5:
+                                u = item.get("url", "")
+                                if u and u.startswith("http"):
+                                    link_view.add_item(
+                                        discord.ui.Button(
+                                            label=item.get("label", "Link"),
+                                            url=u,
+                                            style=discord.ButtonStyle.link,
+                                        )
+                                    )
+                                    has_buttons = True
+            if has_buttons:
+                fallback_view = link_view
+
+        safe_mentions = (
+            allowed_mentions
+            if isinstance(allowed_mentions, discord.AllowedMentions)
+            else discord.AllowedMentions(users=True)
+        )
+        send_kwargs: dict[str, Any] = {
+            "content": content,
+            "embed": primary.to_embed(content=content),
+            "view": fallback_view,
+            "allowed_mentions": safe_mentions,
+        }
+        if file_list:
+            if len(file_list) == 1:
+                send_kwargs["file"] = file_list[0]
+            else:
+                send_kwargs["files"] = file_list
+
+        msg = await target_send(**send_kwargs)
+        if view and msg and hasattr(msg, "id"):
+            setattr(view, "message_id", msg.id)
+            setattr(view, "channel_id", getattr(msg.channel, "id", None))
+            state = getattr(msg, "_state", None)
+            if state and hasattr(state, "store_view"):
+                state.store_view(view, msg.id)
+        return msg
+
+
 async def send_container_response(
     interaction_or_ctx: discord.Interaction | commands.Context | discord.abc.Messageable | discord.User | discord.Member,
     container: KyroContainer | list[KyroContainer],
@@ -322,13 +470,7 @@ async def send_container_response(
     allowed_mentions: discord.AllowedMentions | dict[str, Any] | None = None,
 ) -> Any:
     """Send or edit a message using Components V2 Container(s) with optional file attachments."""
-    # resolve hybrid context interaction if present
-    interaction = getattr(interaction_or_ctx, "interaction", None)
-    if interaction is not None:
-        target = interaction
-    else:
-        target = interaction_or_ctx
-
+    target = interaction_or_ctx
     payload = build_container_payload(
         container,
         view=view,
@@ -337,229 +479,106 @@ async def send_container_response(
     )
     file_list = [file] if file is not None else (files or [])
 
-    interaction = None
-    if isinstance(target, discord.Interaction):
-        interaction = target
-    elif hasattr(target, "interaction") and getattr(target, "interaction", None) is not None:
-        interaction = target.interaction
+    interaction = target if isinstance(target, discord.Interaction) else getattr(target, "interaction", None)
+    if not interaction:
+        return await _dispatch_to_channel(
+            target,
+            container,
+            payload,
+            file_list,
+            view=view,
+            content=content,
+            allowed_mentions=allowed_mentions,
+        )
 
-    if interaction:
-        bot = getattr(interaction, "client", getattr(interaction, "bot", None))
-        app_id = getattr(bot, "application_id", None) or (bot.user.id if bot and bot.user else None)
-        if ephemeral:
-            payload["flags"] = payload.get("flags", 0) | 64  # EPHEMERAL
+    bot = getattr(interaction, "client", getattr(interaction, "bot", None))
+    app_id = getattr(bot, "application_id", None) or (bot.user.id if bot and bot.user else None)
+    channel_obj = getattr(target, "channel", None) or getattr(interaction, "channel", None)
+    if ephemeral:
+        payload["flags"] = payload.get("flags", 0) | 64  # EPHEMERAL
 
-        if interaction.response.is_done():
-            try:
-                if file_list:
-                    form = _prepare_multipart_form(payload, file_list)
-                    msg_data = await bot.http.request(
-                        discord.http.Route(
-                            "POST",
-                            f"/webhooks/{app_id}/{interaction.token}",
-                        ),
-                        form=form,
-                        files=file_list,
-                    )
-                else:
-                    msg_data = await bot.http.request(
-                        discord.http.Route(
-                            "POST",
-                            f"/webhooks/{app_id}/{interaction.token}",
-                        ),
-                        json=payload,
-                    )
-                if view and hasattr(bot, "_connection"):
-                    msg_id = int(msg_data["id"]) if isinstance(msg_data, dict) and "id" in msg_data else None
-                    state = getattr(bot, "_connection", None) or getattr(bot, "_state", None) or bot
-                    if hasattr(state, "store_view"):
-                        state.store_view(view, msg_id)
-                if isinstance(msg_data, dict):
-                    msg_data["_bot"] = bot
-                    msg_data["channel_id"] = interaction.channel_id
-                    channel_obj = getattr(target, "channel", None) or getattr(interaction, "channel", None)
-                    state = getattr(bot, "_connection", bot)
-                    if hasattr(state, "create_message") and channel_obj:
-                        try:
-                            return state.create_message(channel=channel_obj, data=msg_data)
-                        except Exception as cm_err:
-                            logger.debug(f"create_message notice: {cm_err}")
-                return msg_data
-            except Exception as e:
-                logger.warning(f"Interaction followup webhook failed ({e}), falling back to direct channel dispatch...")
-        else:
-            try:
-                # Send initial response via raw interaction callback
-                if file_list:
-                    form = _prepare_multipart_form(payload, file_list, wrapper={"type": 4, "data": payload})
-                    res = await bot.http.request(
-                        discord.http.Route(
-                            "POST",
-                            f"/interactions/{interaction.id}/{interaction.token}/callback",
-                        ),
-                        form=form,
-                        files=file_list,
-                    )
-                else:
-                    res = await bot.http.request(
-                        discord.http.Route(
-                            "POST",
-                            f"/interactions/{interaction.id}/{interaction.token}/callback",
-                        ),
-                        json={"type": 4, "data": payload},
-                    )
-                if view:
-                    state = getattr(bot, "_connection", None) or getattr(bot, "_state", None) or bot
-                    if hasattr(state, "store_view"):
-                        state.store_view(view)
-                return res
-            except discord.HTTPException as e:
-                # 40060: Interaction has already been acknowledged -> Fallback to webhook followup!
-                if e.code == 40060 or "already been acknowledged" in str(e).lower():
-                    try:
-                        if file_list:
-                            form = _prepare_multipart_form(payload, file_list)
-                            msg_data = await bot.http.request(
-                                discord.http.Route(
-                                    "POST",
-                                    f"/webhooks/{app_id}/{interaction.token}",
-                                ),
-                                form=form,
-                                files=file_list,
-                            )
-                        else:
-                            msg_data = await bot.http.request(
-                                discord.http.Route(
-                                    "POST",
-                                    f"/webhooks/{app_id}/{interaction.token}",
-                                ),
-                                json=payload,
-                            )
-                        if isinstance(msg_data, dict):
-                            msg_data["_bot"] = bot
-                            msg_data["channel_id"] = interaction.channel_id
-                            channel_obj = getattr(target, "channel", None) or getattr(interaction, "channel", None)
-                            state = getattr(bot, "_connection", bot)
-                            if hasattr(state, "create_message") and channel_obj:
-                                try:
-                                    return state.create_message(channel=channel_obj, data=msg_data)
-                                except Exception as cm_err:
-                                    logger.debug(f"create_message fallback notice: {cm_err}")
-                        return msg_data
-                    except Exception as e2:
-                        logger.warning(f"Interaction followup fallback failed: {e2}")
-                elif e.code == 10062 or "unknown interaction" in str(e).lower():
-                    logger.warning("Interaction expired (10062), falling back to channel dispatch...")
-                else:
-                    raise
-    else:
-        obj = target
-
-        # Handle User / Member DMs
-        if isinstance(obj, (discord.User, discord.Member)):
-            dm = await obj.create_dm()
-            channel_id = dm.id
-            bot_instance = getattr(obj, "_state", None)
-            http_client = getattr(bot_instance, "http", None)
-        elif isinstance(obj, discord.abc.GuildChannel) or (isinstance(obj, discord.abc.Messageable) and hasattr(obj, "id") and not hasattr(obj, "channel")):
-            channel_id = obj.id
-            bot_instance = getattr(obj, "bot", getattr(obj, "_state", None))
-            http_client = getattr(bot_instance, "http", None) or getattr(getattr(obj, "_state", None), "http", None)
-        elif hasattr(obj, "channel"):
-            channel_id = obj.channel.id
-            bot_instance = getattr(obj, "bot", getattr(obj, "_state", None))
-            http_client = getattr(bot_instance, "http", None) or getattr(getattr(obj, "_state", None), "http", None)
-        else:
-            channel_id = int(obj)
-            bot_instance = getattr(obj, "bot", getattr(obj, "_state", None))
-            http_client = getattr(bot_instance, "http", None) or getattr(getattr(obj, "_state", None), "http", None)
-
-        # Direct bot channel message dispatch via raw Components V2 payload
+    if interaction.response.is_done():
         try:
-            if file_list:
-                form = _prepare_multipart_form(payload, file_list)
-                msg_data = await http_client.request(
-                    discord.http.Route("POST", f"/channels/{channel_id}/messages"),
-                    form=form,
-                    files=file_list,
-                )
-            else:
-                msg_data = await http_client.request(
-                    discord.http.Route("POST", f"/channels/{channel_id}/messages"),
-                    json=payload,
-                )
-            if view and msg_data and isinstance(msg_data, dict) and "id" in msg_data:
-                msg_id = int(msg_data["id"])
-                if not getattr(view, "message_id", None):
-                    setattr(view, "message_id", msg_id)
-                if not getattr(view, "channel_id", None):
-                    setattr(view, "channel_id", channel_id)
-                state = getattr(bot_instance, "_connection", None) or getattr(bot_instance, "_state", None) or bot_instance
-                if hasattr(state, "store_view"):
-                    state.store_view(view, msg_id)
+            msg_data = await _request_webhook_followup(bot, app_id, interaction.token, payload, file_list)
+            return _finalize_http_message(bot, msg_data, interaction.channel_id, channel_obj, view)
+        except Exception as e:
+            logger.warning(f"Interaction followup webhook failed ({e}), falling back to direct channel dispatch...")
+            if channel_obj is not None:
+                fallback_payload = dict(payload)
+                fallback_payload["flags"] = 32768
+                try:
+                    return await _dispatch_to_channel(
+                        channel_obj,
+                        container,
+                        fallback_payload,
+                        file_list,
+                        view=view,
+                        content=content,
+                        allowed_mentions=allowed_mentions,
+                    )
+                except Exception as fb_err:
+                    logger.warning(f"Fallback channel dispatch failed: {fb_err}")
+            return None
 
-            # Reconstruct discord.Message if state is accessible
-            if isinstance(msg_data, dict):
-                msg_data["_bot"] = bot_instance
-                msg_data["channel_id"] = channel_id
-                channel_obj = getattr(obj, "channel", obj if isinstance(obj, discord.abc.Messageable) else None)
-                state = getattr(bot_instance, "_connection", bot_instance)
-                if hasattr(state, "create_message") and channel_obj:
+    cb_route = discord.http.Route(
+        "POST",
+        "/interactions/{interaction_id}/{interaction_token}/callback",
+        interaction_id=interaction.id,
+        interaction_token=interaction.token,
+    )
+    try:
+        if file_list:
+            form = _prepare_multipart_form(payload, file_list, wrapper={"type": 4, "data": payload})
+            res = await bot.http.request(cb_route, form=form, files=file_list)
+        else:
+            res = await bot.http.request(cb_route, json={"type": 4, "data": payload})
+        if view:
+            state = getattr(bot, "_connection", None) or getattr(bot, "_state", None) or bot
+            if hasattr(state, "store_view"):
+                state.store_view(view)
+        return res
+    except discord.HTTPException as e:
+        if e.code == 40060 or "already been acknowledged" in str(e).lower():
+            try:
+                msg_data = await _request_webhook_followup(bot, app_id, interaction.token, payload, file_list)
+                return _finalize_http_message(bot, msg_data, interaction.channel_id, channel_obj, view)
+            except Exception as e2:
+                logger.warning(f"Interaction followup fallback failed: {e2}")
+                if channel_obj is not None:
+                    fallback_payload = dict(payload)
+                    fallback_payload["flags"] = 32768
                     try:
-                        return state.create_message(channel=channel_obj, data=msg_data)
-                    except Exception as cm_err:
-                        logger.debug(f"create_message channel notice: {cm_err}")
-            return msg_data
-        except discord.Forbidden:
-            raise
-        except discord.HTTPException as e:
-            if e.status == 429:
-                logger.error(f"Discord 429 Too Many Requests (Rate limit / Cloudflare): {e}")
-                raise
-            logger.warning(f"Raw Components V2 HTTP request failed ({e}), attempting standard send fallback...")
-            target_send = getattr(obj, "send", None) or getattr(getattr(obj, "channel", None), "send", None)
-            if target_send:
-                primary = container if isinstance(container, KyroContainer) else container[0]
-
-                # Extract link buttons from container into a fallback View if no view is provided
-                fallback_view = view
-                if fallback_view is None:
-                    container_list = container if isinstance(container, list) else [container]
-                    link_view = discord.ui.View(timeout=None)
-                    has_buttons = False
-                    for c in container_list:
-                        for comp in c.components:
-                            if comp.get("type") == 1:
-                                for item in comp.get("components", []):
-                                    if item.get("type") == 2 and item.get("style") == 5:
-                                        lbl = item.get("label", "Link")
-                                        u = item.get("url", "https://discord.com")
-                                        if u and u.startswith("http"):
-                                            link_view.add_item(discord.ui.Button(label=lbl, url=u, style=discord.ButtonStyle.link))
-                                            has_buttons = True
-                    if has_buttons:
-                        fallback_view = link_view
-
-                send_kwargs: dict[str, Any] = {
-                    "content": content,
-                    "embed": primary.to_embed(content=content),
-                    "view": fallback_view,
-                    "allowed_mentions": allowed_mentions or discord.AllowedMentions(users=True),
-                }
-                if file_list:
-                    if len(file_list) == 1:
-                        send_kwargs["file"] = file_list[0]
-                    else:
-                        send_kwargs["files"] = file_list
-
-                msg = await target_send(**send_kwargs)
-                if view and msg and hasattr(msg, "id"):
-                    setattr(view, "message_id", msg.id)
-                    setattr(view, "channel_id", getattr(msg.channel, "id", None))
-                    bot_instance = getattr(msg, "_state", None)
-                    if bot_instance and hasattr(bot_instance, "store_view"):
-                        bot_instance.store_view(view, msg.id)
-                return msg
+                        return await _dispatch_to_channel(
+                            channel_obj,
+                            container,
+                            fallback_payload,
+                            file_list,
+                            view=view,
+                            content=content,
+                            allowed_mentions=allowed_mentions,
+                        )
+                    except Exception as fb_err:
+                        logger.warning(f"40060 fallback channel dispatch failed: {fb_err}")
+                return None
+        elif e.code == 10062 or "unknown interaction" in str(e).lower():
+            logger.warning("Interaction expired (10062), falling back to channel dispatch...")
+            if channel_obj is not None:
+                fallback_payload = dict(payload)
+                fallback_payload["flags"] = 32768
+                try:
+                    return await _dispatch_to_channel(
+                        channel_obj,
+                        container,
+                        fallback_payload,
+                        file_list,
+                        view=view,
+                        content=content,
+                        allowed_mentions=allowed_mentions,
+                    )
+                except Exception as fb_err:
+                    logger.warning(f"Expired interaction channel dispatch failed: {fb_err}")
+            return None
+        else:
             raise
 
 
@@ -588,25 +607,18 @@ async def edit_container_response(
         )
         http_client = getattr(bot, "http", None) or (getattr(bot, "_state", None) and getattr(bot._state, "http", None))
         if http_client and channel_id and msg_id:
+            ch_patch_route = discord.http.Route(
+                "PATCH",
+                "/channels/{channel_id}/messages/{message_id}",
+                channel_id=channel_id,
+                message_id=msg_id,
+            )
             try:
                 if file_list:
                     form = _prepare_multipart_form(payload, file_list)
-                    await http_client.request(
-                        discord.http.Route(
-                            "PATCH",
-                            f"/channels/{channel_id}/messages/{msg_id}",
-                        ),
-                        form=form,
-                        files=file_list,
-                    )
+                    await http_client.request(ch_patch_route, form=form, files=file_list)
                 else:
-                    await http_client.request(
-                        discord.http.Route(
-                            "PATCH",
-                            f"/channels/{channel_id}/messages/{msg_id}",
-                        ),
-                        json=payload,
-                    )
+                    await http_client.request(ch_patch_route, json=payload)
                 if view:
                     state = getattr(bot, "_connection", None) or getattr(bot, "_state", None) or bot
                     if hasattr(state, "store_view"):
@@ -628,48 +640,33 @@ async def edit_container_response(
     # try interaction response callback (type 7 UPDATE_MESSAGE) if not done
     try:
         if not interaction.response.is_done():
+            cb_route = discord.http.Route(
+                "POST",
+                "/interactions/{interaction_id}/{interaction_token}/callback",
+                interaction_id=interaction.id,
+                interaction_token=interaction.token,
+            )
             if file_list:
                 form = _prepare_multipart_form(payload, file_list, wrapper={"type": 7, "data": payload})
-                await bot.http.request(
-                    discord.http.Route(
-                        "POST",
-                        f"/interactions/{interaction.id}/{interaction.token}/callback",
-                    ),
-                    form=form,
-                    files=file_list,
-                )
+                await bot.http.request(cb_route, form=form, files=file_list)
             else:
-                await bot.http.request(
-                    discord.http.Route(
-                        "POST",
-                        f"/interactions/{interaction.id}/{interaction.token}/callback",
-                    ),
-                    json={"type": 7, "data": payload},  # 7 = UPDATE_MESSAGE
-                )
+                await bot.http.request(cb_route, json={"type": 7, "data": payload})
             if view and hasattr(bot, "_connection"):
                 msg_id = interaction.message.id if interaction.message else None
                 bot._connection.store_view(view, msg_id)
             return
         else:
-            # if interaction is already done/deferred, edit original webhook message
+            wh_patch_route = discord.http.Route(
+                "PATCH",
+                "/webhooks/{webhook_id}/{webhook_token}/messages/@original",
+                webhook_id=app_id,
+                webhook_token=interaction.token,
+            )
             if file_list:
                 form = _prepare_multipart_form(payload, file_list)
-                msg_data = await bot.http.request(
-                    discord.http.Route(
-                        "PATCH",
-                        f"/webhooks/{app_id}/{interaction.token}/messages/@original",
-                    ),
-                    form=form,
-                    files=file_list,
-                )
+                msg_data = await bot.http.request(wh_patch_route, form=form, files=file_list)
             else:
-                msg_data = await bot.http.request(
-                    discord.http.Route(
-                        "PATCH",
-                        f"/webhooks/{app_id}/{interaction.token}/messages/@original",
-                    ),
-                    json=payload,
-                )
+                msg_data = await bot.http.request(wh_patch_route, json=payload)
             if view and hasattr(bot, "_connection"):
                 msg_id = None
                 if isinstance(msg_data, dict) and "id" in msg_data:
@@ -684,24 +681,17 @@ async def edit_container_response(
     # fallback to direct channel message edit if interaction expired
     try:
         if interaction.message and interaction.channel_id:
+            ch_patch_route = discord.http.Route(
+                "PATCH",
+                "/channels/{channel_id}/messages/{message_id}",
+                channel_id=interaction.channel_id,
+                message_id=interaction.message.id,
+            )
             if file_list:
                 form = _prepare_multipart_form(payload, file_list)
-                await bot.http.request(
-                    discord.http.Route(
-                        "PATCH",
-                        f"/channels/{interaction.channel_id}/messages/{interaction.message.id}",
-                    ),
-                    form=form,
-                    files=file_list,
-                )
+                await bot.http.request(ch_patch_route, form=form, files=file_list)
             else:
-                await bot.http.request(
-                    discord.http.Route(
-                        "PATCH",
-                        f"/channels/{interaction.channel_id}/messages/{interaction.message.id}",
-                    ),
-                    json=payload,
-                )
+                await bot.http.request(ch_patch_route, json=payload)
             if view and hasattr(bot, "_connection"):
                 bot._connection.store_view(view, interaction.message.id)
     except Exception as e2:

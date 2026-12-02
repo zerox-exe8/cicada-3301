@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import datetime
 import logging
 import secrets
@@ -26,6 +27,7 @@ class PremiumManager:
         self._blocked_users: dict[int, datetime.datetime] = {}
         # Renewal reminder dedup: {guild_id: last_sent_datetime}
         self._reminder_sent: dict[int, datetime.datetime] = {}
+        self._redeem_lock = asyncio.Lock()
 
     def check_rate_limit(self, user_id: int) -> tuple[bool, int]:
         """
@@ -251,114 +253,122 @@ class PremiumManager:
     ) -> dict[str, Any]:
         """Validate and redeem a license key atomically."""
         clean_key = key.strip().upper()
+        norm_type = target_type.strip().lower()
 
-        row = await self.db.fetch_one(
-            "SELECT key, duration_days, target_type, is_used FROM premium_keys WHERE key = ?;",
-            clean_key,
-        )
+        async with self._redeem_lock:
+            row = await self.db.fetch_one(
+                "SELECT key, duration_days, target_type, is_used FROM premium_keys WHERE key = ?;",
+                clean_key,
+            )
 
-        if not row:
-            return {"success": False, "error": "Invalid license key. Please check spelling."}
+            if not row:
+                return {"success": False, "error": "Invalid license key. Please check spelling."}
 
-        if row.get("is_used"):
-            return {"success": False, "error": "This license key has already been redeemed."}
+            if row.get("is_used"):
+                return {"success": False, "error": "This license key has already been redeemed."}
 
-        expected_type = row.get("target_type", "guild").lower()
-        if expected_type != target_type.lower():
-            return {
-                "success": False,
-                "error": f"This key is a `{expected_type.title()}` key, but you tried to redeem it for a `{target_type.title()}`.",
-            }
+            expected_type = str(row.get("target_type", "guild")).strip().lower()
+            if expected_type != norm_type:
+                return {
+                    "success": False,
+                    "error": f"This key is a `{expected_type.title()}` key, but you tried to redeem it for a `{norm_type.title()}`.",
+                }
 
-        duration_days = int(row["duration_days"])
-        now = datetime.datetime.now(datetime.timezone.utc)
-
-        # calculate expiration (0 = lifetime)
-        if duration_days == 0:
-            expires_at = None
-            duration_text = "Lifetime"
-        else:
-            # If already premium, extend duration
-            current_info = self.get_guild_info(target_id) if target_type == "guild" else {"is_premium": False}
-            if current_info.get("is_premium") and current_info.get("expires_at"):
-                base_time = current_info["expires_at"]
-            else:
-                base_time = now
-
-            expires_at = base_time + datetime.timedelta(days=duration_days)
-            duration_text = f"{duration_days} Days"
-
-        # mark key as used
-        await self.db.execute(
-            """
-            UPDATE premium_keys
-            SET is_used = TRUE, redeemed_by = ?, redeemed_target_id = ?, redeemed_at = CURRENT_TIMESTAMP
-            WHERE key = ?;
-            """,
-            redeemer_id,
-            target_id,
-            clean_key,
-        )
-
-        # save into guild_premium or user_premium
-        db_expires_at = expires_at.astimezone(datetime.timezone.utc).replace(tzinfo=None) if expires_at else None
-
-        if target_type == "guild":
-            await self.db.execute(
+            # Atomically claim the key so concurrent requests cannot double-redeem
+            claimed = await self.db.fetch_one(
                 """
-                INSERT INTO guild_premium (guild_id, tier, activated_by, key_used, expires_at)
-                VALUES (?, 'pro', ?, ?, ?)
-                ON CONFLICT (guild_id) DO UPDATE SET
-                    tier = excluded.tier,
-                    activated_by = excluded.activated_by,
-                    key_used = excluded.key_used,
-                    expires_at = excluded.expires_at;
+                UPDATE premium_keys
+                SET is_used = TRUE, redeemed_by = ?, redeemed_target_id = ?, redeemed_at = CURRENT_TIMESTAMP
+                WHERE key = ? AND is_used = FALSE
+                RETURNING key;
                 """,
-                target_id,
                 redeemer_id,
-                clean_key,
-                db_expires_at,
-            )
-            self._guild_cache[target_id] = {"tier": "pro", "expires_at": expires_at}
-
-        else:
-            await self.db.execute(
-                """
-                INSERT INTO user_premium (user_id, tier, key_used, expires_at)
-                VALUES (?, 'pro', ?, ?)
-                ON CONFLICT (user_id) DO UPDATE SET
-                    tier = excluded.tier,
-                    key_used = excluded.key_used,
-                    expires_at = excluded.expires_at;
-                """,
                 target_id,
                 clean_key,
-                db_expires_at,
             )
-            self._user_cache[target_id] = {"tier": "pro", "expires_at": expires_at}
+            if not claimed:
+                return {"success": False, "error": "This license key has already been redeemed."}
 
-        # record Customer Intelligence & Repeat History
-        await self.db.execute(
-            """
-            INSERT INTO premium_customers (target_id, target_type, total_redemptions, total_days_purchased, first_redeemed_at, last_redeemed_at)
-            VALUES (?, ?, 1, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-            ON CONFLICT (target_id) DO UPDATE SET
-                total_redemptions = premium_customers.total_redemptions + 1,
-                total_days_purchased = premium_customers.total_days_purchased + excluded.total_days_purchased,
-                last_redeemed_at = CURRENT_TIMESTAMP;
-            """,
-            target_id,
-            target_type,
-            duration_days,
-        )
+            duration_days = int(row["duration_days"])
+            now = datetime.datetime.now(datetime.timezone.utc)
 
-        logger.info(f"Key {clean_key} successfully redeemed for {target_type} ID {target_id}.")
-        return {
-            "success": True,
-            "duration_text": duration_text,
-            "expires_at": expires_at,
-            "target_type": target_type,
-        }
+            current_info = (
+                self.get_guild_info(target_id)
+                if norm_type == "guild"
+                else (self._user_cache.get(target_id) or {"is_premium": False})
+            )
+            is_active_lifetime = (
+                (current_info.get("is_premium") or current_info.get("tier") == "pro")
+                and current_info.get("expires_at") is None
+            )
+
+            # Calculate expiration (0 = lifetime; preserve existing active lifetime!)
+            if duration_days == 0 or is_active_lifetime:
+                expires_at = None
+                duration_text = "Lifetime" if duration_days == 0 else f"Lifetime (Preserved + {duration_days}d)"
+            else:
+                existing_exp = current_info.get("expires_at")
+                base_time = existing_exp if (existing_exp and existing_exp > now) else now
+                expires_at = base_time + datetime.timedelta(days=duration_days)
+                duration_text = f"{duration_days} Days"
+
+            db_expires_at = expires_at.astimezone(datetime.timezone.utc).replace(tzinfo=None) if expires_at else None
+
+            if norm_type == "guild":
+                await self.db.execute(
+                    """
+                    INSERT INTO guild_premium (guild_id, tier, activated_by, key_used, expires_at)
+                    VALUES (?, 'pro', ?, ?, ?)
+                    ON CONFLICT (guild_id) DO UPDATE SET
+                        tier = excluded.tier,
+                        activated_by = excluded.activated_by,
+                        key_used = excluded.key_used,
+                        expires_at = excluded.expires_at;
+                    """,
+                    target_id,
+                    redeemer_id,
+                    clean_key,
+                    db_expires_at,
+                )
+                self._guild_cache[target_id] = {"tier": "pro", "expires_at": expires_at}
+            else:
+                await self.db.execute(
+                    """
+                    INSERT INTO user_premium (user_id, tier, key_used, expires_at)
+                    VALUES (?, 'pro', ?, ?)
+                    ON CONFLICT (user_id) DO UPDATE SET
+                        tier = excluded.tier,
+                        key_used = excluded.key_used,
+                        expires_at = excluded.expires_at;
+                    """,
+                    target_id,
+                    clean_key,
+                    db_expires_at,
+                )
+                self._user_cache[target_id] = {"tier": "pro", "expires_at": expires_at}
+
+            # Record Customer Intelligence & Repeat History
+            await self.db.execute(
+                """
+                INSERT INTO premium_customers (target_id, target_type, total_redemptions, total_days_purchased, first_redeemed_at, last_redeemed_at)
+                VALUES (?, ?, 1, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                ON CONFLICT (target_id) DO UPDATE SET
+                    total_redemptions = premium_customers.total_redemptions + 1,
+                    total_days_purchased = premium_customers.total_days_purchased + excluded.total_days_purchased,
+                    last_redeemed_at = CURRENT_TIMESTAMP;
+                """,
+                target_id,
+                norm_type,
+                duration_days,
+            )
+
+            logger.info(f"Key {clean_key} successfully redeemed for {norm_type} ID {target_id}.")
+            return {
+                "success": True,
+                "duration_text": duration_text,
+                "expires_at": expires_at,
+                "target_type": norm_type,
+            }
 
     async def grant_premium(
         self,
@@ -368,11 +378,13 @@ class PremiumManager:
         admin_id: int = 0,
     ) -> dict[str, Any]:
         """Directly grant premium without a key (Developer Override with duration stacking)."""
+        norm_type = target_type.strip().lower()
         now = datetime.datetime.now(datetime.timezone.utc)
-        existing_info = self._guild_cache.get(target_id) if target_type == "guild" else self._user_cache.get(target_id)
+        existing_info = self._guild_cache.get(target_id) if norm_type == "guild" else self._user_cache.get(target_id)
         existing_exp = existing_info.get("expires_at") if existing_info else None
+        is_existing_lifetime = existing_info is not None and existing_info.get("expires_at") is None
 
-        if duration_days == 0:
+        if duration_days == 0 or is_existing_lifetime:
             expires_at = None
         else:
             base_time = existing_exp if (existing_exp and existing_exp > now) else now
@@ -380,7 +392,7 @@ class PremiumManager:
 
         db_expires_at = expires_at.astimezone(datetime.timezone.utc).replace(tzinfo=None) if expires_at else None
 
-        if target_type == "guild":
+        if norm_type == "guild":
             await self.db.execute(
                 """
                 INSERT INTO guild_premium (guild_id, tier, activated_by, key_used, expires_at)
@@ -422,7 +434,7 @@ class PremiumManager:
                 last_redeemed_at = CURRENT_TIMESTAMP;
             """,
             target_id,
-            target_type,
+            norm_type,
             duration_days,
         )
 
@@ -529,28 +541,24 @@ class PremiumManager:
         now = datetime.datetime.now(datetime.timezone.utc)
         db_now = now.replace(tzinfo=None)
 
-        # fetch expired guilds
-        expired_guild_rows = await self.db.fetch_all(
-            "SELECT guild_id FROM guild_premium WHERE expires_at IS NOT NULL AND expires_at <= ?;",
-            db_now,
-        )
-        expired_guild_ids = [int(r["guild_id"]) for r in expired_guild_rows]
-
-        if expired_guild_ids:
+        async with self._redeem_lock:
+            expired_guild_rows = await self.db.fetch_all(
+                "DELETE FROM guild_premium WHERE expires_at IS NOT NULL AND expires_at <= ? RETURNING guild_id;",
+                db_now,
+            )
+            expired_guild_ids = [int(r["guild_id"]) for r in expired_guild_rows]
             for g_id in expired_guild_ids:
-                await self.db.execute("DELETE FROM guild_premium WHERE guild_id = ?;", g_id)
                 self._guild_cache.pop(g_id, None)
-            logger.info(f"Swept {len(expired_guild_ids)} expired guild subscription(s).")
+            if expired_guild_ids:
+                logger.info(f"Swept {len(expired_guild_ids)} expired guild subscription(s).")
 
-        # fetch expired users
-        expired_user_rows = await self.db.fetch_all(
-            "SELECT user_id FROM user_premium WHERE expires_at IS NOT NULL AND expires_at <= ?;",
-            db_now,
-        )
-        for r in expired_user_rows:
-            u_id = int(r["user_id"])
-            await self.db.execute("DELETE FROM user_premium WHERE user_id = ?;", u_id)
-            self._user_cache.pop(u_id, None)
+            expired_user_rows = await self.db.fetch_all(
+                "DELETE FROM user_premium WHERE expires_at IS NOT NULL AND expires_at <= ? RETURNING user_id;",
+                db_now,
+            )
+            for r in expired_user_rows:
+                u_id = int(r["user_id"])
+                self._user_cache.pop(u_id, None)
 
         return expired_guild_ids
 

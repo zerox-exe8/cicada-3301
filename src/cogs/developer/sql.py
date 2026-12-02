@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import re
 import time
 from typing import TYPE_CHECKING
 
@@ -31,15 +32,15 @@ class SqlCog(commands.Cog, name="Developer-SQL"):
         Usage:
           ?sql SELECT * FROM guilds LIMIT 5;
         """
-        # clean markdown codeblocks if provided
-        q_clean = query.strip()
-        if q_clean.startswith("```") and q_clean.endswith("```"):
-            lines = q_clean.split("\n")
-            q_clean = "\n".join(lines[1:-1]).strip()
+        # clean markdown codeblocks if provided (handles single-line and multi-line)
+        q_clean = re.sub(r"^```(?:[a-zA-Z0-9_+-]+)?\s*\n?|\s*```$", "", query.strip()).strip()
 
         t_start = time.perf_counter()
         try:
-            is_select = q_clean.strip().upper().startswith(("SELECT", "WITH", "EXPLAIN", "SHOW"))
+            is_select = (
+                q_clean.strip().upper().startswith(("SELECT", "WITH", "EXPLAIN", "SHOW"))
+                or " RETURNING " in q_clean.upper()
+            )
 
             if is_select:
                 rows = await self.bot.db.fetch_all(q_clean)

@@ -41,6 +41,16 @@ class ThemeEmojis:
     KYRO: str = ""
 
 
+def _parse_int(raw: str | None, default: int | None = None) -> int | None:
+    """Safely parse integer environment values without crashing at import time."""
+    if not raw:
+        return default
+    cleaned = raw.strip()
+    if cleaned.isdigit():
+        return int(cleaned)
+    return default
+
+
 def _parse_id_set(raw: str) -> set[int]:
     """Parse comma-separated integer IDs from environment variable, ignoring invalid tokens."""
     if not raw or not raw.strip():
@@ -63,7 +73,7 @@ class Config:
         or os.getenv("TOKEN")
         or ""
     ).strip()
-    CLIENT_ID: int = int(os.getenv("CLIENT_ID", "0"))
+    CLIENT_ID: int = _parse_int(os.getenv("CLIENT_ID"), 0) or 0
 
     # Developer & Owner Authorization
     OWNER_IDS: set[int] = _parse_id_set(os.getenv("OWNER_IDS", ""))
@@ -89,9 +99,7 @@ class Config:
 
     # Environment & Dev Settings
     ENVIRONMENT: str = os.getenv("ENVIRONMENT", "development").lower()
-    DEV_GUILD_ID: int | None = (
-        int(os.getenv("DEV_GUILD_ID")) if os.getenv("DEV_GUILD_ID") else None
-    )
+    DEV_GUILD_ID: int | None = _parse_int(os.getenv("DEV_GUILD_ID"), None)
     SYNC_COMMANDS_ON_STARTUP: bool = (
         os.getenv("SYNC_COMMANDS_ON_STARTUP", "false").lower() in ("true", "1", "yes")
     )

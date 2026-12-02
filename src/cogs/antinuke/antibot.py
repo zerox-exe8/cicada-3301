@@ -75,6 +75,11 @@ class AntiBotCog(commands.Cog):
                     if not self.bot.antinuke_mgr.is_immune(guild, m.id, "bot"):
                         if m.joined_at and (now_ts - m.joined_at).total_seconds() <= 60.0:
                             try:
+                                m_inviter = await resolve_audit_perpetrator(
+                                    guild, discord.AuditLogAction.bot_add, target_id=m.id, retries=1, initial_delay=0.0
+                                )
+                                if m_inviter and self.bot.antinuke_mgr.is_immune(guild, m_inviter.id, "bot"):
+                                    continue
                                 await m.ban(reason="Kyro Antinuke: Mass Bot Raid Sweep", delete_message_seconds=0)
                                 extra_banned.append(m.name)
                             except (discord.NotFound, discord.Forbidden, discord.HTTPException) as ban_err:

@@ -476,6 +476,9 @@ class Giveaways(commands.Cog):
             await send_container_response(ctx, container, ephemeral=True)
             return
 
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await ctx.defer(ephemeral=True)
+
         ends_at = datetime.datetime.now(datetime.timezone.utc) + delta
         gw_emoji = self.bot.custom_emojis.get("discord_giveaway", self.bot.custom_emojis.get("giveaway", "🎉"))
 
@@ -499,6 +502,14 @@ class Giveaways(commands.Cog):
             view=view,
             content=f"### {gw_emoji} New Giveaway {gw_emoji}",
         )
+        msg_id = (
+            int(giveaway_msg["id"])
+            if isinstance(giveaway_msg, dict) and "id" in giveaway_msg
+            else getattr(giveaway_msg, "id", None)
+        )
+        if not msg_id:
+            await ctx.send_error("Could not start giveaway in this channel.")
+            return
 
         # Auto-delete invoking command message if text-based
         if ctx.message and not ctx.interaction:
@@ -511,7 +522,7 @@ class Giveaways(commands.Cog):
         await self.bot.giveaway_mgr.create_giveaway(
             guild_id=ctx.guild.id,
             channel_id=ctx.channel.id,
-            message_id=giveaway_msg.id,
+            message_id=msg_id,
             host_id=ctx.author.id,
             prize=clean_prize,
             winner_count=winners,
@@ -520,7 +531,7 @@ class Giveaways(commands.Cog):
         )
 
         # If slash command, acknowledge ephemeral confirmation
-        if ctx.interaction and not ctx.interaction.response.is_done():
+        if ctx.interaction:
             ack = KyroContainer(accent_color=None)
             ack.add_section(content="**Giveaway Started**")
             ack.add_separator(divider=True)
@@ -569,13 +580,19 @@ class Giveaways(commands.Cog):
 
         mid = int(message_id)
         gw = self.bot.giveaway_mgr.get_giveaway_by_message_id(mid)
+        if gw and int(gw.get("guild_id", 0)) != ctx.guild.id:
+            gw = None
         if not gw:
-            gw_row = await self.bot.db.fetch_one("SELECT * FROM giveaways WHERE message_id = $1;", mid)
+            gw_row = await self.bot.db.fetch_one(
+                "SELECT * FROM giveaways WHERE message_id = $1 AND guild_id = $2;",
+                mid,
+                ctx.guild.id,
+            )
             if not gw_row:
                 container = KyroContainer(accent_color=None)
                 container.add_section(content="**Not Found**")
                 container.add_separator(divider=True)
-                container.add_text(f"{dot} No giveaway found with that message ID.")
+                container.add_text(f"{dot} No giveaway from this server found with that message ID.")
                 container.add_separator(divider=True)
                 container.add_text(f"-# Requested by {ctx.author.display_name}")
                 await send_container_response(ctx, container, ephemeral=True)
@@ -645,12 +662,16 @@ class Giveaways(commands.Cog):
             return
 
         mid = int(message_id)
-        gw_row = await self.bot.db.fetch_one("SELECT * FROM giveaways WHERE message_id = $1;", mid)
+        gw_row = await self.bot.db.fetch_one(
+            "SELECT * FROM giveaways WHERE message_id = $1 AND guild_id = $2;",
+            mid,
+            ctx.guild.id,
+        )
         if not gw_row:
             container = KyroContainer(accent_color=None)
             container.add_section(content="**Not Found**")
             container.add_separator(divider=True)
-            container.add_text(f"{dot} No giveaway found with that message ID.")
+            container.add_text(f"{dot} No giveaway from this server found with that message ID.")
             container.add_separator(divider=True)
             container.add_text(f"-# Requested by {ctx.author.display_name}")
             await send_container_response(ctx, container, ephemeral=True)
@@ -755,7 +776,8 @@ class Giveaways(commands.Cog):
                 end_t = end_t.replace(tzinfo=datetime.timezone.utc)
             ts = int(end_t.timestamp())
             msg_link = f"https://discord.com/channels/{ctx.guild.id}/{g['channel_id']}/{g['message_id']}"
-            prize_title = g["prize"].title() if g["prize"].islower() else g["prize"]
+            prize_raw = g["prize"].title() if g["prize"].islower() else g["prize"]
+            prize_title = prize_raw.replace("[", "(").replace("]", ")")
             winner_label = "Winner" if g["winner_count"] == 1 else "Winners"
             blocks.append(
                 f"**{idx}. [{prize_title}]({msg_link})**\n"

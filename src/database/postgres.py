@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import Any
 
 import asyncpg
@@ -27,13 +28,20 @@ class PostgresDatabase(BaseDatabase):
                     async with self.pool.acquire(timeout=3) as conn:
                         await conn.execute("SELECT 1;")
                     return
-                except Exception:
-                    logger.warning("Database connection pool unhealthy. Cycling connection pool...")
-                    try:
-                        await self.pool.close()
-                    except Exception as close_err:
-                        logger.debug(f"Database pool close notice: {close_err}")
-                    self.pool = None
+                except asyncio.TimeoutError:
+                    # Do not destroy an active pool on transient saturation timeouts.
+                    if self.pool.get_size() > 0:
+                        logger.warning("Database pool saturated during health probe; keeping active pool.")
+                        return
+                except Exception as probe_err:
+                    logger.debug(f"Database pool probe notice: {probe_err}")
+                logger.warning("Database connection pool unhealthy. Cycling connection pool...")
+                old_pool = self.pool
+                self.pool = None
+                try:
+                    await old_pool.close()
+                except Exception as close_err:
+                    logger.debug(f"Database pool close notice: {close_err}")
 
             clean_dsn = self.dsn.replace("postgresql+asyncpg://", "postgresql://")
             delays = [0.5, 1.0, 2.0, 4.0]
@@ -45,6 +53,7 @@ class PostgresDatabase(BaseDatabase):
                         min_size=2,
                         max_size=10,
                         command_timeout=30,
+                        max_inactive_connection_lifetime=300.0,
                         statement_cache_size=0,
                     )
                     logger.info("Database pool self-healed and reconnected successfully.")
@@ -744,43 +753,47 @@ class PostgresDatabase(BaseDatabase):
     def _convert_query(self, query: str) -> str:
         """Convert SQLite-specific query syntax to standard PostgreSQL with quote-aware parameter placeholder conversion."""
         converted = query
-        if "INSERT OR IGNORE INTO" in converted:
-            converted = converted.replace("INSERT OR IGNORE INTO", "INSERT INTO")
-            if "ON CONFLICT" not in converted:
-                converted = converted.rstrip(";") + " ON CONFLICT DO NOTHING;"
+        if re.search(r"\bINSERT\s+OR\s+IGNORE\s+INTO\b", converted, re.IGNORECASE):
+            converted = re.sub(r"\bINSERT\s+OR\s+IGNORE\s+INTO\b", "INSERT INTO", converted, flags=re.IGNORECASE)
+            if not re.search(r"\bON\s+CONFLICT\b", converted, re.IGNORECASE):
+                stripped = converted.rstrip()
+                has_semi = stripped.endswith(";")
+                core = stripped[:-1].rstrip() if has_semi else stripped
+                converted = f"{core} ON CONFLICT DO NOTHING;" if has_semi else f"{core} ON CONFLICT DO NOTHING"
 
         if "?" not in converted:
             return converted
 
-        # Tokenize character by character respecting single and double quotes so literal '?' in strings isn't replaced
+        # Tokenize character by character respecting SQL standard single-quoted ('') and double-quoted identifiers
         result: list[str] = []
         param_idx = 1
         in_single_quote = False
         in_double_quote = False
-        escaped = False
+        i = 0
+        n = len(converted)
 
-        for char in converted:
-            if escaped:
-                result.append(char)
-                escaped = False
-                continue
-
-            if char == "\\":
-                result.append(char)
-                escaped = True
-                continue
-
+        while i < n:
+            char = converted[i]
             if char == "'" and not in_double_quote:
+                result.append(char)
+                if in_single_quote and i + 1 < n and converted[i + 1] == "'":
+                    result.append("'")
+                    i += 2
+                    continue
                 in_single_quote = not in_single_quote
-                result.append(char)
             elif char == '"' and not in_single_quote:
-                in_double_quote = not in_double_quote
                 result.append(char)
+                if in_double_quote and i + 1 < n and converted[i + 1] == '"':
+                    result.append('"')
+                    i += 2
+                    continue
+                in_double_quote = not in_double_quote
             elif char == "?" and not in_single_quote and not in_double_quote:
                 result.append(f"${param_idx}")
                 param_idx += 1
             else:
                 result.append(char)
+            i += 1
 
         return "".join(result)
 
@@ -795,9 +808,15 @@ class PostgresDatabase(BaseDatabase):
             await self._heal_pool()
 
         conn = None
+        acquired_pool = None
         for attempt, delay in enumerate([0.2, 0.5]):
             try:
-                conn = await self.pool.acquire(timeout=10)
+                pool = self.pool
+                if pool is None or pool._closed:
+                    await self._heal_pool()
+                    pool = self.pool
+                conn = await pool.acquire(timeout=10)
+                acquired_pool = pool
                 break
             except (asyncpg.PostgresConnectionError, asyncpg.InterfaceError, asyncio.TimeoutError, OSError) as e:
                 logger.warning(f"Database connection pool acquire error (attempt {attempt+1}): {e}. Retrying in {delay}s...")
@@ -805,12 +824,21 @@ class PostgresDatabase(BaseDatabase):
                 await self._heal_pool()
 
         if conn is None:
-            conn = await self.pool.acquire(timeout=10)
+            pool = self.pool
+            if pool is None or pool._closed:
+                await self._heal_pool()
+                pool = self.pool
+            conn = await pool.acquire(timeout=10)
+            acquired_pool = pool
 
         try:
             return await conn.execute(pg_query, *args)
         finally:
-            await self.pool.release(conn)
+            if conn is not None and acquired_pool is not None:
+                try:
+                    await acquired_pool.release(conn)
+                except Exception as rel_err:
+                    logger.debug(f"Pool release notice: {rel_err}")
 
     async def fetch_one(self, query: str, *args: Any) -> dict[str, Any] | None:
         """Fetch a single record with self-healing retry resilience."""
@@ -820,7 +848,8 @@ class PostgresDatabase(BaseDatabase):
             try:
                 if not self.pool or self.pool._closed:
                     await self._heal_pool()
-                async with self.pool.acquire(timeout=10) as conn:
+                pool = self.pool
+                async with pool.acquire(timeout=10) as conn:
                     row = await conn.fetchrow(pg_query, *args)
                     return dict(row) if row else None
             except (asyncpg.PostgresConnectionError, asyncpg.InterfaceError, asyncio.TimeoutError, ConnectionResetError, OSError) as e:
@@ -831,7 +860,8 @@ class PostgresDatabase(BaseDatabase):
         # Final attempt
         if not self.pool or self.pool._closed:
             await self._heal_pool()
-        async with self.pool.acquire(timeout=10) as conn:
+        pool = self.pool
+        async with pool.acquire(timeout=10) as conn:
             row = await conn.fetchrow(pg_query, *args)
             return dict(row) if row else None
 
@@ -843,7 +873,8 @@ class PostgresDatabase(BaseDatabase):
             try:
                 if not self.pool or self.pool._closed:
                     await self._heal_pool()
-                async with self.pool.acquire(timeout=10) as conn:
+                pool = self.pool
+                async with pool.acquire(timeout=10) as conn:
                     rows = await conn.fetch(pg_query, *args)
                     return [dict(r) for r in rows]
             except (asyncpg.PostgresConnectionError, asyncpg.InterfaceError, asyncio.TimeoutError, ConnectionResetError, OSError) as e:
@@ -854,6 +885,7 @@ class PostgresDatabase(BaseDatabase):
         # Final attempt
         if not self.pool or self.pool._closed:
             await self._heal_pool()
-        async with self.pool.acquire(timeout=10) as conn:
+        pool = self.pool
+        async with pool.acquire(timeout=10) as conn:
             rows = await conn.fetch(pg_query, *args)
             return [dict(r) for r in rows]

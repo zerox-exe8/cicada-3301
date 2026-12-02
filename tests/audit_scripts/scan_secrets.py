@@ -11,11 +11,20 @@ SECRET_PATTERNS = {
     "Groq API Key": re.compile(r"gsk_[a-zA-Z0-9]{48}"),
     "GitHub Classic PAT": re.compile(r"ghp_[a-zA-Z0-9]{36}"),
     "GitHub Fine-Grained PAT": re.compile(r"github_pat_[a-zA-Z0-9_]{82}"),
-    "Postgres DSN with Password": re.compile(r"postgres(?:ql)?://[^:\s@]+:[^@\s]+@[^/\s]+/\w+"),
+    "AWS Access Key": re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
+    "Private Key Block": re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----(?:\s*(?:\\n)?\s*[A-Za-z0-9+/=]{16,}|$)"),
+    "Postgres DSN with Password": re.compile(r"postgres(?:ql)?://[^:\s@]+:[^@\s]+@[^/\s]+/[\w-]+"),
+    "Hardcoded Secret Assignment": re.compile(
+        r"(?i)(?:NEXTAUTH_SECRET|DASHBOARD_TOKEN|SPOTIFY_CLIENT_SECRET|DISCORD_CLIENT_SECRET)\s*[:=]\s*['\"][A-Za-z0-9_/+=-]{16,}['\"]"
+    ),
 }
 
 EXCLUDED_DIRS = {
     ".git",
+    ".next",
+    "dist",
+    "build",
+    "coverage",
     "assets",
     "__pycache__",
     ".pytest_cache",
@@ -27,6 +36,8 @@ EXCLUDED_DIRS = {
 
 EXCLUDED_FILES = {
     ".env",
+    ".env.local",
+    ".env.production",
     ".env.example",
     "AUDIT.md",
     "scan_secrets.py",
@@ -39,7 +50,7 @@ EXCLUDED_FILES = {
 BINARY_EXTENSIONS = {
     ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp",
     ".so", ".dll", ".dylib", ".exe", ".bin", ".pyc",
-    ".zip", ".tar", ".gz",
+    ".zip", ".tar", ".gz", ".pack", ".wasm", ".woff", ".woff2",
 }
 
 

@@ -109,7 +109,11 @@ class MusicAnalytics:
                 """,
                 user_id,
             )
-            total = sum(r["plays"] for r in artist_rows) if artist_rows else 0
+            count_row = await self.bot.db.fetch_one(
+                "SELECT COALESCE(SUM(play_count), 0) AS total FROM user_music_history WHERE user_id = $1;",
+                user_id,
+            )
+            total = int(count_row["total"]) if count_row else 0
             return {
                 "total_plays": total,
                 "top_artists": [r["artist"] for r in artist_rows],

@@ -147,6 +147,7 @@ class MonitorCog(commands.Cog, name="Developer-Monitor"):
         loop_ms = (time.perf_counter() - t_loop) * 1000
 
         t_db = time.perf_counter()
+        db_ms = float("inf")
         try:
             await self.bot.db.fetch_one("SELECT 1;")
             db_ms = (time.perf_counter() - t_db) * 1000

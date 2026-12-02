@@ -16,7 +16,7 @@
 # (render.yaml stays untouched for the bot service.)
 
 services:
-  - type: worker
+  - type: pserv
     name: kyro-lavalink
     runtime: docker
     dockerfilePath: ./lavalink-node/Dockerfile

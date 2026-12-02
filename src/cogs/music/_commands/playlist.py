@@ -93,8 +93,10 @@ async def handle_like(ctx: CustomContext, cog: Music) -> None:
         await ctx.send_warning(f"`{save_title}` is already saved in your Favorites playlist.")
         return
 
-    # add track to playlist (safely access URL)
-    track_web_url = getattr(current, "url", None) or getattr(current, "stream_url", "")
+    # add track to playlist (never persist volatile CDN stream URLs as permanent track URLs)
+    track_web_url = (getattr(current, "url", None) or "").strip()
+    if any(cdn in track_web_url.lower() for cdn in (".mp4", ".m4a", ".aac", ".m3u8", "saavncdn", "googlevideo")):
+        track_web_url = ""
     await db.execute(
         "INSERT INTO user_playlist_tracks (playlist_id, title, author, duration, url) VALUES ($1, $2, $3, $4, $5);",
         playlist_id,

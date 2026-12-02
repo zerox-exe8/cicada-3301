@@ -248,7 +248,7 @@ class KyroSentinel:
 
         # Determine target developers
         dev_ids: set[int] = set()
-        perm_mgr = getattr(self.bot, "permission_mgr", None)
+        perm_mgr = getattr(self.bot, "perm_mgr", None) or getattr(self.bot, "permission_mgr", None)
         if perm_mgr and hasattr(perm_mgr, "_developer_ids"):
             dev_ids.update(perm_mgr._developer_ids)
         if getattr(self.bot, "owner_ids", None):
@@ -256,9 +256,8 @@ class KyroSentinel:
         elif getattr(self.bot, "owner_id", None):
             dev_ids.add(self.bot.owner_id)
 
-        # Fallback to configured developer and owner IDs
-        if not dev_ids:
-            dev_ids.update(Config.OWNER_IDS | Config.DEVELOPER_IDS)
+        # Fallback / merge configured developer and owner IDs
+        dev_ids.update(Config.OWNER_IDS | Config.DEVELOPER_IDS)
 
         container = KyroContainer(accent_color=None)
         container.add_text(f"## 🚨 Sentinel Alert • `{incident.id}`")
@@ -374,6 +373,13 @@ class KyroSentinel:
 
     async def _check_lavalink_health(self) -> None:
         """Verify Wavelink Lavalink Node connection and auto-reconnect if dropped."""
+        if (
+            not Config.LAVALINK_URI
+            and not Config.LAVALINK_FALLBACK_URIS
+            and not Config.LAVALINK_AUTO_DISCOVER
+        ):
+            return
+
         import wavelink
         try:
             node = wavelink.Pool.get_node()
@@ -594,6 +600,8 @@ class KyroSentinel:
         try:
             await close_pool_nodes()
             node = await connect_lavalink_node(self.bot, inactive_player_timeout=300)
+            if not node:
+                raise LavalinkUnavailable("No reachable Lavalink node during sentinel reconnect.")
             self._circuit_breakers.pop("lavalink_node", None)
             logger.info(f"Sentinel: Lavalink node reconnected ({node.uri}).")
         except Exception as e:
@@ -682,7 +690,7 @@ class KyroSentinel:
 
         music_cog = self.bot.get_cog("Music")
         if music_cog and hasattr(music_cog, "controller"):
-            players = getattr(music_cog.controller, "_players", {})
+            players = getattr(music_cog.controller, "players", {})
             active_players = sum(1 for p in players.values() if getattr(p, "is_playing", False))
 
         # Overall Status (true un-resolved tracking)

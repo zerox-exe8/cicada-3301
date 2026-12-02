@@ -128,6 +128,10 @@ class MusicControlView(discord.ui.View):
 
         # Update controller card preserving the exact Components V2 container layout
         await player.update_controller_message(force=True)
+        try:
+            await interaction.delete_original_response()
+        except Exception as del_err:
+            logger.debug(f"Music view delete original response notice: {del_err}")
 
     @discord.ui.button(
         label="Skip",
@@ -156,6 +160,10 @@ class MusicControlView(discord.ui.View):
             return
 
         create_tracked_task(player.skip(), name="view_skip")
+        try:
+            await interaction.delete_original_response()
+        except Exception as del_err:
+            logger.debug(f"Music view delete original response notice: {del_err}")
 
     @discord.ui.button(
         label="Vol -",
@@ -180,6 +188,10 @@ class MusicControlView(discord.ui.View):
         cur_vol = int(player.volume * 100)
         player.set_volume(cur_vol - 10)
         create_tracked_task(player.update_controller_message(force=True), name="view_voldown")
+        try:
+            await interaction.delete_original_response()
+        except Exception as del_err:
+            logger.debug(f"Music view delete original response notice: {del_err}")
 
     @discord.ui.button(
         label="Vol +",
@@ -204,6 +216,10 @@ class MusicControlView(discord.ui.View):
         cur_vol = int(player.volume * 100)
         player.set_volume(cur_vol + 10)
         create_tracked_task(player.update_controller_message(force=True), name="view_volup")
+        try:
+            await interaction.delete_original_response()
+        except Exception as del_err:
+            logger.debug(f"Music view delete original response notice: {del_err}")
 
     @discord.ui.button(
         label="Stop",
@@ -227,6 +243,10 @@ class MusicControlView(discord.ui.View):
 
         player._disconnect_announced = True
         await player.stop()
+        try:
+            await interaction.delete_original_response()
+        except Exception as del_err:
+            logger.debug(f"Music view delete original response notice: {del_err}")
 
     @discord.ui.button(
         label="Like",

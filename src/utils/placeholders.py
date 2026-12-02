@@ -144,10 +144,11 @@ def resolve_placeholders(
         "{newline}": "\n",
     }
 
-    result = text
-    for key, val in replacements.items():
-        if key in result:
-            result = result.replace(key, str(val))
+    if any(k in text for k in replacements):
+        pattern = re.compile("|".join(re.escape(k) for k in sorted(replacements, key=len, reverse=True)))
+        result = pattern.sub(lambda m: str(replacements[m.group(0)]), text)
+    else:
+        result = text
 
     if user:
         # Replace standalone un-bracketed @user or @member (e.g. "@user welcome!")

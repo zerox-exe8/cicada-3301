@@ -45,6 +45,10 @@ class Sticky(commands.Cog):
 
         lock = self.bot.sticky_mgr.get_lock(channel_id)
         async with lock:
+            # Re-check sticky state inside lock to avoid race bursts
+            sticky_data = self.bot.sticky_mgr.get_sticky(channel_id)
+            if not sticky_data or not sticky_data.get("is_enabled", True):
+                return
             # safe deletion of previous sticky message
             old_msg_id = sticky_data.get("last_message_id")
             if old_msg_id:
@@ -59,10 +63,11 @@ class Sticky(commands.Cog):
             # build and send new sticky note at the bottom
             container = KyroContainer(accent_color=None)
             title = sticky_data.get("embed_title") or "📌 Pinned Notice"
+            body = str(sticky_data.get("content", ""))[:3500]
             container.add_section(
                 content=(
-                    f"### {title}\n"
-                    f"{sticky_data['content']}"
+                    f"### {title[:200]}\n"
+                    f"{body}"
                 )
             )
 

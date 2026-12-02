@@ -840,15 +840,13 @@ class DevFeedCog(commands.Cog):
             return
 
         self._is_dispatching = True
-        # Immediately record dispatch timestamp for all eligible guilds so no other loop or task can re-qualify
-        for g_id in eligible_guilds.keys():
-            await self.bot.dev_mgr.update_last_dispatch(g_id, now_ist)
-
         try:
             # harvest balanced batch of up to 10 top-signal items across all categories
             candidates = await self.bot.dev_mgr.harvest_balanced_batch(target_total=10)
             if not candidates:
                 return
+            for g_id in eligible_guilds.keys():
+                await self.bot.dev_mgr.update_last_dispatch(g_id, now_ist)
 
             # Strictly enforce maximum 10 items per batch
             candidates = candidates[:10]

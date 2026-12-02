@@ -588,6 +588,7 @@ class AntinukePanelCog(commands.Cog):
         if log_channel is not None and log_channel.name.lower() in ("kyro_logs", "kyro-logs"):
             try:
                 await log_channel.delete(reason="Kyro Antinuke disabled — auto-removing kyro_logs channel")
+                await self.bot.antinuke_mgr.update_settings(guild.id, log_channel_id=None)
             except (discord.Forbidden, discord.HTTPException) as e:
                 logger.warning(f"Could not delete kyro_logs in guild {guild.id}: {e}")
 

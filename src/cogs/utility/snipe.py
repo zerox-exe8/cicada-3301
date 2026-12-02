@@ -267,7 +267,10 @@ class SnipeCog(commands.Cog, name="Utility-Snipe"):
 
             body_sections.append("\n".join(user_lines))
 
-        container.add_text("\n\n".join(body_sections))
+        body_text = "\n\n".join(body_sections)
+        if len(body_text) > 3800:
+            body_text = body_text[:3790] + "\n... *(truncated)*"
+        container.add_text(body_text)
 
         # Render images/GIFs directly inside container (up to 2)
         for media_url in media_to_render[:2]:

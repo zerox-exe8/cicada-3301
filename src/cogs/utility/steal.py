@@ -282,8 +282,13 @@ class StealDashboardView(discord.ui.View):
         final_name = resolve_unique_name(base_name, existing_emoji_names, max_len=32)
 
         try:
+            own_session = self.bot.session is None
             session = self.bot.session or aiohttp.ClientSession()
-            img_bytes = await fetch_and_compress_image(session, self.target.url, is_sticker=False)
+            try:
+                img_bytes = await fetch_and_compress_image(session, self.target.url, is_sticker=False)
+            finally:
+                if own_session:
+                    await session.close()
             new_emoji = await self.guild.create_custom_emoji(
                 name=final_name,
                 image=img_bytes,
@@ -360,8 +365,13 @@ class StealDashboardView(discord.ui.View):
         final_name = resolve_unique_name(base_name, existing_sticker_names, max_len=30)
 
         try:
+            own_session = self.bot.session is None
             session = self.bot.session or aiohttp.ClientSession()
-            sticker_bytes = await fetch_and_compress_image(session, self.target.url, is_sticker=True)
+            try:
+                sticker_bytes = await fetch_and_compress_image(session, self.target.url, is_sticker=True)
+            finally:
+                if own_session:
+                    await session.close()
             sticker_file = discord.File(io.BytesIO(sticker_bytes), filename=f"{final_name}.png")
 
             new_sticker = await self.guild.create_sticker(

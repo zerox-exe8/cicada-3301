@@ -7,6 +7,7 @@ import os
 import secrets
 import time
 from typing import TYPE_CHECKING, Callable
+from urllib.parse import urlparse
 
 import discord
 from aiohttp import web
@@ -51,33 +52,20 @@ class HealthServer:
             if request.method == "OPTIONS":
                 return await handler(request)
 
-            expected = (os.getenv("DASHBOARD_TOKEN") or getattr(Config, "DASHBOARD_TOKEN", "")).strip()
-            is_prod = getattr(Config, "ENVIRONMENT", "development").lower() == "production"
-
-            if not expected:
-                if is_prod:
+            if not self._check_dashboard_auth(request):
+                expected = (os.getenv("DASHBOARD_TOKEN") or getattr(Config, "DASHBOARD_TOKEN", "")).strip()
+                is_prod = getattr(Config, "ENVIRONMENT", "development").lower() == "production"
+                if not expected and is_prod:
                     return web.json_response(
                         {"error": "Dashboard API disabled: DASHBOARD_TOKEN not configured in production"},
                         status=503,
                         headers=self._cors_headers(request),
                     )
-                # In non-production, only allow loopback without token
-                remote = getattr(request, "remote", "")
-                if remote not in ("127.0.0.1", "::1", "localhost", None):
-                    return web.json_response(
-                        {"error": "Unauthorized: Valid Bearer token required"},
-                        status=401,
-                        headers=self._cors_headers(request),
-                    )
-            else:
-                auth = request.headers.get("Authorization", "").strip()
-                expected_header = f"Bearer {expected}"
-                if not secrets.compare_digest(auth, expected_header):
-                    return web.json_response(
-                        {"error": "Unauthorized: Valid Bearer token required"},
-                        status=401,
-                        headers=self._cors_headers(request),
-                    )
+                return web.json_response(
+                    {"error": "Unauthorized: Valid Bearer token required"},
+                    status=401,
+                    headers=self._cors_headers(request),
+                )
 
         return await handler(request)
 
@@ -99,8 +87,8 @@ class HealthServer:
         return web.Response(status=204, headers=self._cors_headers(request))
 
     def _cors_headers(self, request: web.Request | None = None) -> dict[str, str]:
-        """Produce CORS headers restricted to DASHBOARD_ORIGINS or allowed dev origins."""
-        origin = request.headers.get("Origin", "") if request else ""
+        """Produce CORS headers strictly restricted to configured DASHBOARD_ORIGINS or local dev loopback."""
+        origin = request.headers.get("Origin", "").strip() if request else ""
         allowed_origins = getattr(Config, "DASHBOARD_ORIGINS", []) or [
             o.strip() for o in os.getenv("DASHBOARD_ORIGINS", "").split(",") if o.strip()
         ]
@@ -108,26 +96,31 @@ class HealthServer:
         headers: dict[str, str] = {
             "Access-Control-Allow-Methods": "GET, PATCH, OPTIONS",
             "Access-Control-Allow-Headers": "Content-Type, Authorization",
+            "Vary": "Origin",
         }
 
         if origin and allowed_origins and origin in allowed_origins:
             headers["Access-Control-Allow-Origin"] = origin
         elif not allowed_origins:
             is_prod = getattr(Config, "ENVIRONMENT", "development").lower() == "production"
-            if not is_prod:
-                headers["Access-Control-Allow-Origin"] = origin or "*"
-        elif allowed_origins:
-            headers["Access-Control-Allow-Origin"] = allowed_origins[0]
+            if not is_prod and origin:
+                parsed = urlparse(origin)
+                if parsed.scheme in ("http", "https") and parsed.hostname in ("localhost", "127.0.0.1", "::1"):
+                    headers["Access-Control-Allow-Origin"] = origin
 
         return headers
 
     def _check_dashboard_auth(self, request: web.Request) -> bool:
-        """Bearer-token guard for write endpoints with constant-time comparison and environment gating."""
+        """Bearer-token guard with constant-time comparison and direct-loopback-only dev bypass."""
         expected = (os.getenv("DASHBOARD_TOKEN") or getattr(Config, "DASHBOARD_TOKEN", "")).strip()
         if not expected:
             is_local_dev = getattr(Config, "ENVIRONMENT", "development").lower() in ("dev", "development", "local")
             remote = getattr(request, "remote", "")
-            if is_local_dev and remote in ("127.0.0.1", "::1", "localhost", None):
+            has_proxy_headers = any(
+                request.headers.get(h)
+                for h in ("X-Forwarded-For", "Forwarded", "X-Real-IP")
+            )
+            if is_local_dev and not has_proxy_headers and remote in ("127.0.0.1", "::1", "localhost"):
                 return True
             return False
 
@@ -203,7 +196,7 @@ class HealthServer:
             return web.json_response({"error": "Bot gateway not initialized"}, status=503, headers=self._cors_headers(request))
 
         ws_ping = round(bot.latency * 1000) if (bot.latency and not math.isnan(bot.latency)) else 0
-        total_members = sum(getattr(g, "member_count", 0) for g in bot.guilds)
+        total_members = sum((getattr(g, "member_count", 0) or 0) for g in bot.guilds)
 
         active_players = 0
         music_cog = bot.get_cog("Music")

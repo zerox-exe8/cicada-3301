@@ -54,7 +54,7 @@ class EmojiRegistry:
                             logger.debug(f"Could not auto-upload icons_Download: {e}")
 
                 # Auto-sync white_line if not yet uploaded
-                if "white_line" not in self._emojis:
+                if "white_line" not in self._emojis and len(self._emojis) < 50:
                     from pathlib import Path
                     wl_path = Path(__file__).resolve().parent.parent.parent / "assets" / "emoji" / "white_line.png"
                     if wl_path.exists():

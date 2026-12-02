@@ -179,69 +179,64 @@ class ChatDefenseCog(commands.Cog):
 
         # ── 2. Anti-Invites (Server Advertising Filter) ──
         if self.bot.antinuke_mgr.is_module_enabled(guild.id, "anti_invites"):
-            invite_match = INVITE_REGEX.search(content)
-            if invite_match:
+            current_vanity = (guild.vanity_url_code or "").lower()
+            for invite_match in INVITE_REGEX.finditer(content):
                 code = invite_match.group(1).lower()
-                current_vanity = (guild.vanity_url_code or "").lower()
-                is_self_invite = False
                 if current_vanity and code == current_vanity:
-                    is_self_invite = True
+                    continue
 
-                if not is_self_invite:
-                    try:
-                        await message.delete()
-                    except (discord.NotFound, discord.Forbidden, discord.HTTPException) as del_err:
-                        logger.debug(f"Anti-invite delete notice: {del_err}")
+                try:
+                    await message.delete()
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException) as del_err:
+                    logger.debug(f"Anti-invite delete notice: {del_err}")
 
-                    # If author is an unwhitelisted bot, eliminate it immediately
-                    if author.bot:
-                        punish_result = await execute_punishment(
-                            self.bot,
-                            guild,
-                            author,
-                            "Anti-Invite Protection",
-                            f"Unauthorized bot advertising external invite code: {code}",
-                        )
-                    else:
-                        punish_result = "Message Deleted"
-                        asyncio.create_task(
-                            self._send_silent_toast(
-                                message.channel,
-                                "-# ⚠️ External Discord invites are not allowed in this server.",
-                                delete_after=3.5,
-                            )
-                        )
-
-                    await dispatch_antinuke_log(
+                if author.bot:
+                    punish_result = await execute_punishment(
                         self.bot,
                         guild,
-                        "Anti-Invite Protection",
                         author,
-                        punish_result,
-                        "External Invite Neutralized",
-                        extra=f"Channel: {message.channel.mention}\nCode: `{code}`",
+                        "Anti-Invite Protection",
+                        f"Unauthorized bot advertising external invite code: {code}",
                     )
-                    return True
+                else:
+                    punish_result = "Message Deleted"
+                    asyncio.create_task(
+                        self._send_silent_toast(
+                            message.channel,
+                            "-# ⚠️ External Discord invites are not allowed in this server.",
+                            delete_after=3.5,
+                        )
+                    )
+
+                await dispatch_antinuke_log(
+                    self.bot,
+                    guild,
+                    "Anti-Invite Protection",
+                    author,
+                    punish_result,
+                    "External Invite Neutralized",
+                    extra=f"Channel: {message.channel.mention}\nCode: `{code}`",
+                )
+                return True
 
         # ── 3. Anti-Link (Developer & Tech Safe Filter) ──
         if self.bot.antinuke_mgr.is_module_enabled(guild.id, "anti_link"):
-            url_match = URL_REGEX.search(content)
-            if url_match:
+            for url_match in URL_REGEX.finditer(content):
                 raw_url = url_match.group(0)
                 if not raw_url.startswith(("http://", "https://")):
                     raw_url = "https://" + raw_url
 
                 try:
                     parsed = urlparse(raw_url)
-                    domain = (parsed.netloc or "").lower().split(":")[0]
-                    if domain.startswith("www."):
-                        clean_domain = domain[4:]
-                    else:
-                        clean_domain = domain
+                    domain = (parsed.hostname or "").lower()
+                    clean_domain = domain[4:] if domain.startswith("www.") else domain
 
-                    is_trusted = (
-                        clean_domain in TRUSTED_TECH_DOMAINS
-                        or any(clean_domain.endswith("." + d) for d in TRUSTED_TECH_DOMAINS)
+                    is_trusted = bool(
+                        clean_domain
+                        and (
+                            clean_domain in TRUSTED_TECH_DOMAINS
+                            or any(clean_domain.endswith("." + d) for d in TRUSTED_TECH_DOMAINS)
+                        )
                     )
 
                     if not is_trusted:
@@ -284,14 +279,10 @@ class ChatDefenseCog(commands.Cog):
         # ── 4. Anti-Mass-Mention (Ping Raid Guard & Unauthorized @everyone/@here Killer) ──
         if self.bot.antinuke_mgr.is_module_enabled(guild.id, "anti_mass_mention"):
             total_mentions = len(message.mentions) + len(message.role_mentions)
-            has_raw_everyone = bool(
-                message.mention_everyone
-                or "@everyone" in content
-                or "@here" in content
-            )
+            has_real_everyone = bool(message.mention_everyone)
 
-            # Trigger on unauthorized @everyone/@here or 3+ mentions
-            if has_raw_everyone or total_mentions >= 3:
+            # Trigger on actual @everyone/@here ping or 3+ mentions
+            if has_real_everyone or total_mentions >= 3:
                 try:
                     await message.delete()
                 except (discord.NotFound, discord.Forbidden, discord.HTTPException) as del_err:
@@ -299,7 +290,7 @@ class ChatDefenseCog(commands.Cog):
 
                 breach_reason = (
                     "Unauthorized @everyone/@here ping abuse"
-                    if has_raw_everyone
+                    if has_real_everyone
                     else f"Mass mention ping flood ({total_mentions} mentions)"
                 )
 

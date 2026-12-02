@@ -549,10 +549,17 @@ class DevPulseManager:
                         salary_max = job.get("annualSalaryMax")
                         curr = job.get("salaryCurrency", "USD")
                         comp_str = "Paid / Competitive"
-                        if salary_min and salary_max:
-                            comp_str = f"${salary_min:,} - ${salary_max:,} {curr}/yr"
-                        elif salary_min:
-                            comp_str = f"${salary_min:,}+ {curr}"
+                        try:
+                            s_min = int(float(salary_min)) if salary_min is not None and str(salary_min).strip() else None
+                            s_max = int(float(salary_max)) if salary_max is not None and str(salary_max).strip() else None
+                        except (ValueError, TypeError):
+                            s_min, s_max = None, None
+                        if s_min and s_max:
+                            comp_str = f"${s_min:,} - ${s_max:,} {curr}/yr"
+                        elif s_min:
+                            comp_str = f"${s_min:,}+ {curr}"
+                        elif salary_min and salary_max:
+                            comp_str = f"{salary_min} - {salary_max} {curr}"
 
                         # High-resolution authentic company logo
                         logo_url = job.get("companyLogo")
@@ -626,7 +633,7 @@ class DevPulseManager:
                 async with session.get("https://remoteok.com/api?tag=dev", headers=headers) as resp:
                     if resp.status == 200:
                         data = await resp.json(content_type=None)
-                        jobs = [j for j in data if isinstance(j, dict) and j.get("position")]
+                        jobs = [j for j in data if isinstance(j, dict) and j.get("position")] if isinstance(data, list) else []
                         for job in jobs:
                             pos = job.get("position", "")
                             comp = job.get("company", "Tech Startup")
@@ -893,9 +900,8 @@ class DevPulseManager:
     # -------------------------------------------------------------------------
     async def harvest_all(self) -> list[DevPulseStory]:
         """Execute concurrent harvest across all developer opportunity sources with in-batch cross-deduplication."""
-        connector = aiohttp.TCPConnector(ssl=False)
         timeout = aiohttp.ClientTimeout(total=12)
-        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
             results = await asyncio.gather(
                 self._harvest_bounties(session),
                 self._harvest_jobs(session),
@@ -938,9 +944,8 @@ class DevPulseManager:
     async def harvest_balanced_batch(self, target_total: int = 10) -> list[DevPulseStory]:
         """Harvest high-signal developer opportunities across all 4 key categories (Tools, Free Perks/Coupons, Remote Jobs, Bounties/Hackathons),
         enforcing strict multi-layer deduplication and balanced distribution (3 tools, 3 perks, 2 jobs, 2 bounties/hackathons)."""
-        connector = aiohttp.TCPConnector(ssl=False)
         timeout = aiohttp.ClientTimeout(total=12)
-        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
             tools_res, perks_res, jobs_res, bounties_res, hackathons_res = await asyncio.gather(
                 self._harvest_ai_tools(session, limit=6),
                 self._harvest_perks(session, limit=6),
@@ -1033,11 +1038,10 @@ class DevPulseManager:
 
     async def fetch_category(self, category: str, limit: int = 4) -> list[DevPulseStory]:
         """Fetch fresh opportunity stories on-demand for a single category, filtering out seen items."""
-        connector = aiohttp.TCPConnector(ssl=False)
         timeout = aiohttp.ClientTimeout(total=10)
         cat = category.strip().lower()
 
-        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
             if cat in {"bounties", "bounty"}:
                 res = await self._harvest_bounties(session)
             elif cat in {"jobs", "careers", "internships"}:

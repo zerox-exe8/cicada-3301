@@ -217,7 +217,8 @@ class TranslatorManager:
 
         try:
             encoded_query = urllib.parse.quote(clean_text)
-            url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={target_lang}&dt=t&q={encoded_query}"
+            encoded_target = urllib.parse.quote(target_lang, safe="")
+            url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={encoded_target}&dt=t&q={encoded_query}"
             headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Kyro-Translator/1.0"}
 
             async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=4.0)) as resp:
@@ -269,13 +270,18 @@ class TranslatorManager:
                     ) as g_resp:
                         if g_resp.status == 200:
                             g_data = await g_resp.json()
-                            parts = g_data.get("candidates", [])[0].get("content", {}).get("parts", [])
-                            if parts:
-                                parsed = json.loads(parts[0].get("text", "{}"))
-                                if parsed.get("translated"):
-                                    res = (parsed["translated"], parsed.get("detected", "auto"))
-                                    self._set_cache(cache_key, res)
-                                    return res
+                            candidates = g_data.get("candidates") or []
+                            if candidates:
+                                parts = candidates[0].get("content", {}).get("parts", [])
+                                if parts:
+                                    raw_text = str(parts[0].get("text", "{}")).strip()
+                                    if raw_text.startswith("```"):
+                                        raw_text = raw_text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+                                    parsed = json.loads(raw_text)
+                                    if isinstance(parsed, dict) and parsed.get("translated"):
+                                        res = (parsed["translated"], parsed.get("detected", "auto"))
+                                        self._set_cache(cache_key, res)
+                                        return res
             except Exception as e:
                 logger.debug(f"Notice during Gemini translation fallback: {e}")
 

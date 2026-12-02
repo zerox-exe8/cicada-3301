@@ -144,7 +144,10 @@ class SnipeAllCog(commands.Cog, name="Utility-SnipeAll"):
 
             body_sections.append("\n".join(user_lines))
 
-        container.add_text("\n\n".join(body_sections))
+        body_text = "\n\n".join(body_sections)
+        if len(body_text) > 3800:
+            body_text = body_text[:3790] + "\n... *(truncated)*"
+        container.add_text(body_text)
 
         for media_url in media_to_render[:2]:
             container.add_media(media_url)

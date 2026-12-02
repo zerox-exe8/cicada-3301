@@ -453,8 +453,7 @@ class TechRealtimeManager:
         created_session = False
         if session is None:
             created_session = True
-            connector = aiohttp.TCPConnector(ssl=False)
-            session = aiohttp.ClientSession(connector=connector)
+            session = aiohttp.ClientSession()
 
         async def _fetch_health(provider: str, meta: dict[str, str]) -> tuple[str, str]:
             summary_url = meta["summary_url"]

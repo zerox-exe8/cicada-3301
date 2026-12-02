@@ -133,7 +133,7 @@ class AutoEvents(commands.Cog):
                     content=(
                         f"**Welcome to {guild.name}!**\n"
                         f"> Hey {member.mention}, welcome to the server!\n"
-                        f"> You are our **{guild.member_count:,}th** member."
+                        f"> You are our **{(guild.member_count or 0):,}th** member."
                     )
                 )
             elif event_type == "leave":
@@ -141,7 +141,7 @@ class AutoEvents(commands.Cog):
                     content=(
                         f"**Goodbye!**\n"
                         f"> **{member.name}** has left **{guild.name}**.\n"
-                        f"> We now have **{guild.member_count:,}** members."
+                        f"> We now have **{(guild.member_count or 0):,}** members."
                     )
                 )
             elif event_type == "boost":
@@ -1130,13 +1130,23 @@ class AutoEvents(commands.Cog):
             )
             return
 
-        # security / Permission check for mass mentions
-        if ("@everyone" in ping_content or "@here" in ping_content) and not getattr(ctx.author.guild_permissions, "mention_everyone", False):
+        # security / Permission check for mass mentions, role pings, and target channel access
+        can_mention_all = getattr(ctx.author.guild_permissions, "mention_everyone", False)
+        if ("@everyone" in ping_content or "@here" in ping_content) and not can_mention_all:
             await ctx.send_error(
                 "You need the **Mention @everyone, @here, and All Roles** permission to send mass mention announcements.",
                 title="Permission Denied",
             )
             return
+
+        if isinstance(target_channel, discord.abc.GuildChannel):
+            author_perms = target_channel.permissions_for(ctx.author)
+            if not author_perms.view_channel or not author_perms.send_messages:
+                await ctx.send_error(
+                    f"You need `View Channel` and `Send Messages` permissions in {target_channel.mention}.",
+                    title="Permission Denied",
+                )
+                return
 
         # bot Channel Permission Check
         if isinstance(target_channel, discord.TextChannel):
@@ -1153,6 +1163,21 @@ class AutoEvents(commands.Cog):
 
         # resolve outer ping message placeholders
         resolved_ping = resolve_placeholders(ping_content, user=ctx.author, guild=ctx.guild)
+        allowed_role_ids: list[discord.abc.Snowflake] = []
+        for r_id_str in re.findall(r"<@&(\d+)>", resolved_ping):
+            role_obj = ctx.guild.get_role(int(r_id_str))
+            if role_obj:
+                if can_mention_all or role_obj.mentionable:
+                    allowed_role_ids.append(discord.Object(id=role_obj.id))
+                else:
+                    await ctx.send_error(
+                        f"You do not have permission to ping unmentionable role `{role_obj.name}`.",
+                        title="Permission Denied",
+                    )
+                    return
+
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await ctx.defer(ephemeral=True)
 
         # build the container from saved template
         draft = ContainerDraft.from_dict(template)
@@ -1165,13 +1190,17 @@ class AutoEvents(commands.Cog):
             default_avatar=avatar_url,
         )
 
-        # dispatch container with outer ping and allowed mentions
+        # dispatch container with outer ping and scoped allowed mentions
         try:
             target_msg = await send_container_response(
                 target_channel,
                 container,
                 content=resolved_ping,
-                allowed_mentions=discord.AllowedMentions(everyone=True, roles=True, users=True),
+                allowed_mentions=discord.AllowedMentions(
+                    everyone=can_mention_all,
+                    roles=allowed_role_ids if allowed_role_ids else False,
+                    users=True,
+                ),
             )
 
             # Record interactive card for dropdown/button handling if interactive
@@ -1190,14 +1219,14 @@ class AutoEvents(commands.Cog):
                 )
 
             # Delete the trigger message if dispatched in the same channel to keep it clean
-            if ctx.channel.id == target_channel.id and ctx.guild.me.guild_permissions.manage_messages:
+            if ctx.channel.id == target_channel.id and ctx.guild.me.guild_permissions.manage_messages and ctx.message:
                 try:
                     await ctx.message.delete()
                 except (discord.NotFound, discord.Forbidden, discord.HTTPException) as del_err:
                     logger.debug(f"Announcement trigger message delete notice: {del_err}")
 
-            # If sent to a different channel, send confirmation to invoker
-            if ctx.channel.id != target_channel.id:
+            # Send confirmation when dispatched to another channel OR when invoked as slash command
+            if ctx.channel.id != target_channel.id or ctx.interaction is not None:
                 ch_mention = getattr(target_channel, "mention", f"#{target_channel}")
                 resp_container = KyroContainer(accent_color=None)
                 resp_container.add_section(
@@ -1212,7 +1241,7 @@ class AutoEvents(commands.Cog):
                     f"• **Ping Message:** `{resolved_ping}`\n"
                     f"-# Dispatched by {ctx.author.display_name}"
                 )
-                await send_container_response(ctx, resp_container)
+                await send_container_response(ctx, resp_container, ephemeral=bool(ctx.interaction))
 
         except Exception as e:
             logger.error(f"Failed to post announcement for embed '{embed_name}': {e}", exc_info=e)

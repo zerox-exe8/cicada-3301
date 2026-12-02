@@ -147,6 +147,7 @@ class AntinukeManager:
 
         # 4. Load recent incident logs
         try:
+            self._incident_cache.clear()
             recent_logs = await self.db.fetch_all(
                 "SELECT * FROM antinuke_incident_logs ORDER BY created_at DESC LIMIT 200;"
             )
@@ -498,6 +499,14 @@ class AntinukeManager:
         valid_history = [ts for ts in history if now - ts <= window_seconds]
         valid_history.append(now)
         self._action_history[key] = valid_history
+
+        if len(self._action_history) > 2000:
+            stale_keys = [
+                k for k, vals in self._action_history.items()
+                if not vals or (now - vals[-1]) > max(window_seconds * 4.0, 60.0)
+            ]
+            for sk in stale_keys:
+                self._action_history.pop(sk, None)
 
         return len(valid_history) >= max_allowed
 

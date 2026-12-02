@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import asyncio
 import logging
+import time
 from typing import TYPE_CHECKING
 
 import discord
@@ -20,6 +20,7 @@ class AntiPruneCog(commands.Cog):
 
     def __init__(self, bot: KyroBot) -> None:
         self.bot = bot
+        self._recent_prunes: dict[tuple[int, int], float] = {}
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member) -> None:
@@ -29,7 +30,7 @@ class AntiPruneCog(commands.Cog):
             return
 
         perpetrator = await resolve_audit_perpetrator(
-            guild, discord.AuditLogAction.member_prune, max_age_seconds=10.0
+            guild, discord.AuditLogAction.member_prune, max_age_seconds=10.0, use_cache=False
         )
 
         if not perpetrator:
@@ -37,6 +38,16 @@ class AntiPruneCog(commands.Cog):
 
         if self.bot.antinuke_mgr.is_immune(guild, perpetrator.id, "prune"):
             return
+
+        now_mono = time.monotonic()
+        prune_key = (guild.id, perpetrator.id)
+        if now_mono - self._recent_prunes.get(prune_key, 0.0) < 15.0:
+            return
+        self._recent_prunes[prune_key] = now_mono
+        if len(self._recent_prunes) > 500:
+            self._recent_prunes = {
+                k: ts for k, ts in self._recent_prunes.items() if now_mono - ts < 60.0
+            }
 
         punish_res = await execute_punishment(
             self.bot, guild, perpetrator, "Anti-Prune", "Triggered unauthorized member prune"

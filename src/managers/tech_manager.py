@@ -1068,9 +1068,8 @@ class TechNewsManager:
     # -------------------------------------------------------------------------
     async def harvest_all(self) -> list[TechStory]:
         """Execute concurrent harvest across all high-signal sources with in-batch cross-deduplication."""
-        connector = aiohttp.TCPConnector(ssl=False)
         timeout = aiohttp.ClientTimeout(total=10)
-        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
             results = await asyncio.gather(
                 self._harvest_github(session),
                 self._harvest_hackernews(session),
@@ -1112,9 +1111,8 @@ class TechNewsManager:
     async def harvest_balanced_batch(self, target_total: int = 10) -> list[TechStory]:
         """Harvest high-signal tech stories across all 5 key categories (AI, GitHub, Security, Consumer Tech, Systems/Hardware),
         enforcing strict multi-layer deduplication and balanced distribution (2 per category to total 10 items)."""
-        connector = aiohttp.TCPConnector(ssl=False)
         timeout = aiohttp.ClientTimeout(total=12)
-        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
             ai_res, gh_res, sec_res, tech_res, hn_res, phor_res = await asyncio.gather(
                 self._harvest_huggingface(session, limit=6),
                 self._harvest_github(session, limit=6),
@@ -1200,11 +1198,10 @@ class TechNewsManager:
 
     async def fetch_category(self, category: str, limit: int = 4) -> list[TechStory]:
         """Fetch fresh stories on-demand for a single category, filtering out seen items."""
-        connector = aiohttp.TCPConnector(ssl=False)
         timeout = aiohttp.ClientTimeout(total=10)
         cat = category.strip().lower()
 
-        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
             if cat == "github":
                 res = await self._harvest_github(session)
             elif cat in {"tech", "gadgets"}:

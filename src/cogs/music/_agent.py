@@ -183,19 +183,20 @@ class MusicAgent:
             logger.debug(f"Node probe check notice: {node_err}")
 
         # Check if another coroutine is already actively healing the node
-        if self._node_is_healing and self._node_heal_event is not None:
+        if not force and self._node_is_healing and self._node_heal_event is not None:
             logger.debug("MusicAgent: Single-flight in progress. Awaiting existing node heal...")
             await self._node_heal_event.wait()
-            return True, "Lavalink node restored via concurrent single-flight."
+            return getattr(self, "_last_heal_result", (False, "Lavalink node recovery completed."))
 
         async with self._node_heal_lock:
             # Double-check inside lock
-            if self._node_is_healing and self._node_heal_event is not None:
+            if not force and self._node_is_healing and self._node_heal_event is not None:
                 await self._node_heal_event.wait()
-                return True, "Lavalink node restored via concurrent single-flight."
+                return getattr(self, "_last_heal_result", (False, "Lavalink node recovery completed."))
 
             self._node_is_healing = True
             self._node_heal_event = asyncio.Event()
+            result: tuple[bool, str] = (False, "Lavalink node recovery did not complete.")
 
             try:
                 logger.warning("MusicAgent: Initiating master single-flight Lavalink pool reconnect...")
@@ -203,28 +204,31 @@ class MusicAgent:
                 # Jittered brief delay to allow network socket to settle
                 await asyncio.sleep(random.uniform(0.1, 0.4))
 
-                # Close every dead socket in the pool. `Pool.nodes` returns a copy,
-                # so the pool is cleaned through close_pool_nodes() instead of the
-                # no-op `Pool.nodes.clear()`.
                 await close_pool_nodes()
 
-                # Connect to the primary node, falling back to any configured
-                # alternatives when it is unreachable.
                 new_node = await connect_lavalink_node(
                     self.bot,
                     inactive_player_timeout=300,
                 )
+                if not new_node:
+                    result = (False, "No reachable Lavalink node available.")
+                    self._last_heal_result = result
+                    return result
 
                 self._metrics["node_reconnects"] += 1
                 logger.info("MusicAgent: Lavalink node pool re-established successfully.")
-                return True, f"Lavalink node reconnected ({new_node.uri})."
+                result = (True, f"Lavalink node reconnected ({new_node.uri}).")
+                self._last_heal_result = result
+                return result
 
             except Exception as e:
                 logger.error(
                     f"MusicAgent: Failed during single-flight node heal: {err_text(e)}",
                     exc_info=True,
                 )
-                return False, err_text(e)
+                result = (False, err_text(e))
+                self._last_heal_result = result
+                return result
 
             finally:
                 self._node_is_healing = False

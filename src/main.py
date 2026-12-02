@@ -76,7 +76,7 @@ def get_current_bot() -> KyroBot | None:
     return active_bot
 
 
-async def run_bot_loop() -> None:
+async def run_bot_loop() -> int:
     """Run bot with smart exponential backoff for Cloudflare / Discord 429 rate limits."""
     global active_bot
 
@@ -84,7 +84,7 @@ async def run_bot_loop() -> None:
         Config.validate()
     except ValueError as e:
         logger.critical(f"Configuration error: {e}")
-        return
+        return 1
 
     delay = 15.0
 
@@ -136,18 +136,19 @@ async def run_bot_loop() -> None:
                 await asyncio.sleep(15)
         except discord.LoginFailure as e:
             logger.critical(f"FATAL: Discord Login Failure (Invalid Token): {e}")
-            break
+            return 1
         except (asyncio.CancelledError, KeyboardInterrupt):
             logger.info("Bot execution cancelled.")
-            break
+            return 0
         except Exception as e:
             logger.error(f"Connection glitch: {e}. Retrying in 10s...", exc_info=e)
             await asyncio.sleep(10)
         finally:
             active_bot = None
+    return 0
 
 
-async def main() -> None:
+async def main() -> int:
     """Launch 24/7 Web Server and resilient bot loop."""
     # start Web Server first so Render Port Scan passes immediately (<1s)
     server = HealthServer(bot_getter=get_current_bot)
@@ -155,13 +156,15 @@ async def main() -> None:
 
     # run bot loop
     try:
-        await run_bot_loop()
+        return await run_bot_loop()
     finally:
         await server.stop()
 
 
 if __name__ == "__main__":
+    exit_code = 0
     try:
-        asyncio.run(main())
+        exit_code = asyncio.run(main())
     except KeyboardInterrupt:
         logger.info("Bot execution interrupted by user.")
+    sys.exit(exit_code)

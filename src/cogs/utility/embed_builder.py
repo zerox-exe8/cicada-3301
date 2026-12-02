@@ -1240,6 +1240,11 @@ class EmbedBuilderView(discord.ui.View):
         self.guild_id: int | None = getattr(author, "guild", None).id if getattr(author, "guild", None) else None
         self._setup_dynamic_buttons()
 
+    async def on_timeout(self) -> None:
+        """Release reference from active_views map when builder session expires."""
+        if self.message_id:
+            EmbedBuilderView.active_views.pop(self.message_id, None)
+
     def _setup_dynamic_buttons(self) -> None:
         self._sync_controls()
 
@@ -1669,10 +1674,19 @@ class EmbedBuilderView(discord.ui.View):
             await send_container_response(interaction, c, ephemeral=True)
             return
 
-        text_channels = [c for c in guild.text_channels if c.permissions_for(guild.me).send_messages][:25]
+        def _can_user_post(ch: discord.TextChannel, member: discord.User | discord.Member) -> bool:
+            bot_perms = ch.permissions_for(guild.me)
+            if not bot_perms.send_messages:
+                return False
+            if isinstance(member, discord.Member):
+                u_perms = ch.permissions_for(member)
+                return bool(u_perms.view_channel and u_perms.send_messages)
+            return True
+
+        text_channels = [c for c in guild.text_channels if _can_user_post(c, interaction.user)][:25]
         if not text_channels:
             c = KyroContainer()
-            c.add_section(content="**Channel Error**\n> No accessible text channels found.")
+            c.add_section(content="**Channel Error**\n> No accessible text channels where both you and the bot can send messages.")
             await send_container_response(interaction, c, ephemeral=True)
             return
 
@@ -1699,6 +1713,13 @@ class EmbedBuilderView(discord.ui.View):
                     c.add_section(content="**Channel Error**\n> Target channel not found.")
                     await send_container_response(inter, c, ephemeral=True)
                     return
+                if isinstance(inter.user, discord.Member):
+                    up = target_ch.permissions_for(inter.user)
+                    if not up.view_channel or not up.send_messages:
+                        c = KyroContainer()
+                        c.add_section(content="**Permission Denied**\n> You lack `View Channel` or `Send Messages` in that channel.")
+                        await send_container_response(inter, c, ephemeral=True)
+                        return
 
                 container = self.parent_view.draft.to_container(
                     user=self.parent_view.author,
@@ -1993,6 +2014,12 @@ class EmbedBuilder(commands.Cog):
                     await ctx.send_error(f"Channel '{target_or_name}' not found.")
                     return
             actual_name = template_name
+
+        if isinstance(target_channel, discord.abc.GuildChannel) and isinstance(ctx.author, discord.Member):
+            ap = target_channel.permissions_for(ctx.author)
+            if not ap.view_channel or not ap.send_messages:
+                await ctx.send_error(f"You lack `View Channel` or `Send Messages` permission in {target_channel.mention}.")
+                return
 
         clean_name = re.sub(r"[^a-zA-Z0-9_-]", "", actual_name.lower())
         template_data = await self.bot.embed_mgr.get_template(ctx.guild.id, clean_name)

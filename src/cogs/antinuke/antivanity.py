@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import asyncio
 import logging
+import time
 from typing import TYPE_CHECKING
 
 import discord
@@ -25,6 +25,7 @@ class AntiVanityCog(commands.Cog):
 
     def __init__(self, bot: KyroBot) -> None:
         self.bot = bot
+        self._recent_restores: dict[int, float] = {}
 
     @commands.Cog.listener()
     async def on_guild_update(self, before: discord.Guild, after: discord.Guild) -> None:
@@ -35,8 +36,11 @@ class AntiVanityCog(commands.Cog):
         if not before.vanity_url_code or before.vanity_url_code == after.vanity_url_code:
             return
 
+        if time.monotonic() - self._recent_restores.get(after.id, 0.0) < 4.0:
+            return
+
         perpetrator = await resolve_audit_perpetrator(
-            after, discord.AuditLogAction.guild_update, max_age_seconds=10.0
+            after, discord.AuditLogAction.guild_update, max_age_seconds=10.0, use_cache=False
         )
 
         if not perpetrator:
@@ -46,6 +50,7 @@ class AntiVanityCog(commands.Cog):
             return
 
         # Restore vanity code
+        self._recent_restores[after.id] = time.monotonic()
         restored = await restore_vanity(self.bot, after, before.vanity_url_code)
 
         # Punish attacker

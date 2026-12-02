@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import io
+import ipaddress
 import logging
+import socket
+from urllib.parse import urlparse
 
 import aiohttp
 
 try:
-    from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
+    from PIL import Image, ImageDraw, ImageFilter
     HAS_PIL = True
 except ImportError:
     HAS_PIL = False
@@ -17,6 +21,48 @@ logger = logging.getLogger("Kyro.Utils.ImageTools")
 MAX_IMAGE_BYTES = 8 * 1024 * 1024  # 8 MB cap
 
 
+async def _is_public_url(url: str) -> bool:
+    """Reject non-HTTP(S) schemes and URLs resolving to private/loopback/link-local IPs."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.strip().lower()
+    if host in ("localhost", "ip6-localhost") or host.endswith((".local", ".internal")):
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        return not (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        )
+    except ValueError:
+        pass
+    try:
+        loop = asyncio.get_running_loop()
+        infos = await loop.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+        if not infos:
+            return False
+        for info in infos:
+            addr = info[4][0]
+            ip_obj = ipaddress.ip_address(addr.split("%")[0])
+            if (
+                ip_obj.is_private
+                or ip_obj.is_loopback
+                or ip_obj.is_link_local
+                or ip_obj.is_multicast
+                or ip_obj.is_reserved
+                or ip_obj.is_unspecified
+            ):
+                return False
+        return True
+    except Exception:
+        return False
+
+
 async def download_image_bytes(
     url: str,
     session: aiohttp.ClientSession,
@@ -24,12 +70,12 @@ async def download_image_bytes(
 ) -> bytes | None:
     """
     Download image bytes safely from URL.
-    Restricts to http/https schemes and caps payload size to prevent OOM/SSRF.
+    Restricts to public http/https URLs and caps payload size to prevent OOM/SSRF.
     """
-    if not isinstance(url, str) or not (url.startswith("http://") or url.startswith("https://")):
+    if not isinstance(url, str) or not await _is_public_url(url):
         return None
     try:
-        async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=10), allow_redirects=False) as resp:
             if resp.status != 200:
                 return None
             content_length = resp.headers.get("Content-Length")

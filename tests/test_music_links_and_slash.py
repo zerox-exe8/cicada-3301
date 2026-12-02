@@ -147,6 +147,8 @@ async def test_execute_play_playlist_sanitizes_card_and_avoids_playlist_url_on_t
     fake_player = MagicMock()
     fake_player.is_connected = True
     fake_player.is_playing = False
+    fake_player.is_paused = False
+    fake_player.current = None
     fake_player.voice_client = SimpleNamespace(channel=SimpleNamespace(id=77))
     fake_player.queue = []
     fake_player.add_tracks = AsyncMock()

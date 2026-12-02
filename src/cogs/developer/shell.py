@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import re
 import time
 from typing import TYPE_CHECKING
 
@@ -31,11 +32,8 @@ class ShellCog(commands.Cog, name="Developer-Shell"):
         Usage:
           ?sh <command>
         """
-        # clean markdown codeblocks if provided
-        cmd_clean = command.strip()
-        if cmd_clean.startswith("```") and cmd_clean.endswith("```"):
-            lines = cmd_clean.split("\n")
-            cmd_clean = "\n".join(lines[1:-1]).strip()
+        # clean markdown codeblocks if provided (handles single-line and multi-line)
+        cmd_clean = re.sub(r"^```(?:[a-zA-Z0-9_+-]+)?\s*\n?|\s*```$", "", command.strip()).strip()
 
         t_start = time.perf_counter()
         try:

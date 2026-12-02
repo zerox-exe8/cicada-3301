@@ -194,6 +194,7 @@ class GuildPlayer:
         self._autoplay_same_artist_count: int = 0
         self.is_247: bool = False
         self._is_paused: bool = False
+        self._was_paused_for_empty_vc: bool = False
 
         # UI & Communication
         self.home_channel: Optional[discord.TextChannel | discord.Thread] = None
@@ -924,7 +925,8 @@ class GuildPlayer:
     async def stop(self) -> None:
         """Stop playback and disconnect."""
         self.cancel_empty_vc_timer(auto_resume=False)
-        self.queue.clear()
+        async with self._queue_lock:
+            self.queue.clear()
         self.current = None
         self.autoplay_history.clear()
         self._autoplay_last_artist = ""
@@ -946,6 +948,10 @@ class GuildPlayer:
                 logger.warning(
                     f"Guild {self.guild.id}: voice disconnect failed: {type(e).__name__}: {e}"
                 )
+            try:
+                self.voice_client.cleanup()
+            except Exception as cl_err:
+                logger.debug(f"Guild {self.guild.id}: voice cleanup notice: {cl_err}")
             self.voice_client = None
 
         # Clear reference without deleting card from chat
@@ -1043,7 +1049,7 @@ class GuildPlayer:
                     if fallback_trk and fallback_trk.stream_url:
                         fallback_trk._load_failed_retried = True
                         p = await self._resolve_playable(fallback_trk)
-                        if p:
+                        if p and self.voice_client and getattr(self.voice_client, "connected", False):
                             fallback_trk._playable = p
                             self.current = fallback_trk
                             # Update active Now Playing controller card with recovered track details

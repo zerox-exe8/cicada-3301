@@ -37,6 +37,7 @@ async def resolve_audit_perpetrator(
     max_age_seconds: float = 14.0,
     retries: int = 3,
     initial_delay: float = 0.25,
+    use_cache: bool = True,
 ) -> discord.Member | discord.User | None:
     """
     Resilient, latency-tolerant audit log resolver for antinuke triggers.
@@ -48,11 +49,12 @@ async def resolve_audit_perpetrator(
 
     client = getattr(getattr(guild, "_state", None), "_get_client", lambda: None)()
     sec_agent = getattr(client, "security_agent", None) if client else None
-    if sec_agent:
+    if use_cache and sec_agent:
         cached = sec_agent.check_audit_cache(guild.id, action, target_id)
         if cached:
             return cached
 
+    bot_user_id = guild.me.id if guild.me else getattr(getattr(client, "user", None), "id", None)
     delays = [initial_delay, 0.5, 0.85]
     for attempt in range(retries):
         await asyncio.sleep(delays[attempt] if attempt < len(delays) else 0.5)
@@ -61,6 +63,8 @@ async def resolve_audit_perpetrator(
             async for entry in guild.audit_logs(action=action, limit=8):
                 elapsed = (now - entry.created_at).total_seconds()
                 if elapsed > max_age_seconds:
+                    continue
+                if bot_user_id and entry.user and entry.user.id == bot_user_id:
                     continue
 
                 found_user = None
@@ -71,7 +75,7 @@ async def resolve_audit_perpetrator(
                     found_user = entry.user
 
                 if found_user:
-                    if sec_agent:
+                    if use_cache and sec_agent:
                         sec_agent.store_audit_cache(guild.id, action, target_id, found_user)
                     return found_user
         except (discord.Forbidden, discord.HTTPException) as e:
@@ -306,8 +310,9 @@ async def dispatch_antinuke_log(
     container.add_section(content=f"**{badge_str}Security Alert — {action}**")
     container.add_separator(divider=True)
 
+    offender_display = f"**{offender}** `「{offender.id}」`" if offender else "`Unresolved Actor`"
     items = [
-        f"> {dot} **User:** **{offender}** `「{offender.id}」`",
+        f"> {dot} **User:** {offender_display}",
         f"> {dot} **Punishment:** `{punishment_result}`",
         f"> {dot} **Action Taken:** `{recovery_status}`",
     ]
@@ -324,8 +329,8 @@ async def dispatch_antinuke_log(
         await bot.antinuke_mgr.record_incident(
             guild_id=guild.id,
             action=action,
-            perpetrator_id=offender.id,
-            perpetrator_tag=str(offender),
+            perpetrator_id=offender.id if offender else 0,
+            perpetrator_tag=str(offender) if offender else "Unresolved",
             punishment=punishment_result,
             mitigation=recovery_status,
             details=extra or "",
@@ -342,7 +347,20 @@ async def dispatch_antinuke_log(
             logger.warning(f"Guild {guild.id}: Could not send antinuke log to channel {log_channel.id}: {e}")
 
     # Critical DM Alert to Server Owner
-    critical_actions = ["Vanity Hijack", "Everyone Protection", "Mass Ban Attack", "Mass Channel Delete", "Mass Role Delete", "Mass Bot Raid"]
+    critical_actions = [
+        "Anti-Vanity",
+        "Anti-Everyone",
+        "Anti-Ban",
+        "Anti-Channel",
+        "Anti-Role",
+        "Anti-Bot",
+        "Vanity Hijack",
+        "Everyone Protection",
+        "Mass Ban Attack",
+        "Mass Channel Delete",
+        "Mass Role Delete",
+        "Mass Bot Raid",
+    ]
     if any(c in action for c in critical_actions):
         try:
             owner = guild.owner or await guild.fetch_member(guild.owner_id)

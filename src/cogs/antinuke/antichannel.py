@@ -42,7 +42,7 @@ class AntiChannelCog(commands.Cog):
         if not perpetrator:
             return
 
-        if self.bot.antinuke_mgr.is_immune(guild, perpetrator.id, "channel"):
+        if self.bot.antinuke_mgr.is_immune(guild, perpetrator.id, "channel_delete"):
             return
 
         punish_res = await execute_punishment(
@@ -79,7 +79,7 @@ class AntiChannelCog(commands.Cog):
         if not perpetrator:
             return
 
-        if self.bot.antinuke_mgr.is_immune(guild, perpetrator.id, "channel"):
+        if self.bot.antinuke_mgr.is_immune(guild, perpetrator.id, "channel_create"):
             return
 
         is_raid = self.bot.antinuke_mgr.check_rate_limit(

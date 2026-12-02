@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import TYPE_CHECKING
 
 import discord
@@ -20,26 +21,36 @@ class AntiWebhookCog(commands.Cog):
 
     def __init__(self, bot: KyroBot) -> None:
         self.bot = bot
+        self._processed_entry_ids: dict[int, float] = {}
 
     @commands.Cog.listener()
     async def on_webhooks_update(self, channel: discord.abc.GuildChannel) -> None:
         """Instant rogue webhook killer."""
         guild = channel.guild
-        if not self.bot.antinuke_mgr.is_module_enabled(guild.id, "webhook"):
+        if not self.bot.antinuke_mgr.is_module_enabled(guild.id, "webhook_create"):
             return
 
         await asyncio.sleep(0.3)
+        now_mono = time.monotonic()
+        if len(self._processed_entry_ids) > 500:
+            self._processed_entry_ids = {
+                eid: ts for eid, ts in self._processed_entry_ids.items() if now_mono - ts < 60.0
+            }
+
         try:
             now = discord.utils.utcnow()
             async for entry in guild.audit_logs(action=discord.AuditLogAction.webhook_create, limit=6):
                 if (now - entry.created_at).total_seconds() > 10.0:
                     continue
+                if entry.id in self._processed_entry_ids:
+                    continue
+                self._processed_entry_ids[entry.id] = now_mono
 
                 perpetrator = entry.user
                 if not perpetrator:
                     continue
 
-                if self.bot.antinuke_mgr.is_immune(guild, perpetrator.id, "webhook"):
+                if self.bot.antinuke_mgr.is_immune(guild, perpetrator.id, "webhook_create"):
                     continue
 
                 # Kill the webhook immediately
@@ -66,7 +77,7 @@ class AntiWebhookCog(commands.Cog):
                     self.bot, guild, perpetrator, "Anti-Webhook", f"Created rogue webhook in #{channel.name}"
                 )
 
-                mitigation = "Webhook Deleted" if killed else "Webhook Blocked"
+                mitigation = "Webhook Deleted" if killed else "Webhook Delete Failed"
 
                 await dispatch_antinuke_log(
                     self.bot,

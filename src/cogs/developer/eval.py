@@ -4,6 +4,7 @@ import ast
 import asyncio
 import io
 import os
+import re
 import sys
 import textwrap
 import time
@@ -33,10 +34,8 @@ class EvalCog(commands.Cog, name="Developer-Eval"):
     @is_owner()
     async def eval_code(self, ctx: CustomContext, *, code: str) -> None:
         """Execute asynchronous Python code snippet in safe sandbox."""
-        # Clean markdown code blocks if provided
-        if code.startswith("```") and code.endswith("```"):
-            lines = code.split("\n")
-            code = "\n".join(lines[1:-1])
+        # Clean markdown code blocks if provided (handles single-line and multi-line)
+        code = re.sub(r"^```(?:[a-zA-Z0-9_+-]+)?\s*\n?|\s*```$", "", code.strip())
         code = code.strip("` \n")
 
         bot = self.bot

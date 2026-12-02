@@ -243,13 +243,18 @@ async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] =
                 pl = None
 
             if pl and pl.tracks:
-                was_idle = not player.is_playing
+                was_idle = not player.is_playing and player.is_paused is not True
                 if was_idle:
                     player.current = None
 
-                # If the playlist URL specifies a targeted video, play that exact song first!
-                target_vid_m = re.search(r"(?:v=|\/|youtu\.be\/)([a-zA-Z0-9_-]{11})", clean_q)
-                target_vid = target_vid_m.group(1) if target_vid_m else None
+                # Only match explicit YouTube video IDs from YouTube URLs (never Spotify/SoundCloud IDs)
+                target_vid = None
+                if "youtube.com" in clean_q.lower() or "youtu.be" in clean_q.lower():
+                    target_vid_m = re.search(
+                        r"(?:youtube\.com/(?:watch\?(?:.*&)?v=|embed/|shorts/|live/)|youtu\.be/)([a-zA-Z0-9_-]{11})(?:[?&#/]|$)",
+                        clean_q,
+                    )
+                    target_vid = target_vid_m.group(1) if target_vid_m else None
 
                 target_idx = -1
                 if target_vid:
@@ -366,9 +371,14 @@ async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] =
                 await send_container_response(ctx, err_c)
                 return
             else:
-                # If the URL contained a specific video (e.g. watch?v=...&list=...), fallback to playing that video!
-                target_vid_m = re.search(r"(?:v=|\/|youtu\.be\/)([a-zA-Z0-9_-]{11})", clean_q)
-                target_vid = target_vid_m.group(1) if target_vid_m else None
+                # Only fallback to a single YouTube video when the URL is explicitly a YouTube URL
+                target_vid = None
+                if "youtube.com" in clean_q.lower() or "youtu.be" in clean_q.lower():
+                    target_vid_m = re.search(
+                        r"(?:youtube\.com/(?:watch\?(?:.*&)?v=|embed/|shorts/|live/)|youtu\.be/)([a-zA-Z0-9_-]{11})(?:[?&#/]|$)",
+                        clean_q,
+                    )
+                    target_vid = target_vid_m.group(1) if target_vid_m else None
                 if target_vid:
                     clean_q = f"https://www.youtube.com/watch?v={target_vid}"
                     # Fall through to standard single track lookup below!

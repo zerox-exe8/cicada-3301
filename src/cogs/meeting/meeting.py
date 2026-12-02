@@ -7,6 +7,7 @@ import io
 import logging
 import os
 import struct
+import threading
 import time
 import wave
 from dataclasses import dataclass, field
@@ -465,6 +466,7 @@ class MeetingAudioSink(AudioSinkBase):
         self._opus_decoders: dict[int, Any] = {}
         self._ratecv_states: dict[int, Any] = {}
         self.speaker_has_speech: dict[Any, bool] = {}
+        self._buffer_lock = threading.Lock()
 
     def wants_opus(self) -> bool:
         """Request decoded PCM frames from voice_recv's PacketDecoder.
@@ -595,76 +597,77 @@ class MeetingAudioSink(AudioSinkBase):
                 hex_lead = raw_lead[:3].hex() if raw_lead else "pcm"
                 self._first_hex = f"{hex_lead}(amp={peak_amp})"
 
-            # --- Resolve speaker identity ---
-            uid: Any = None
-            name: str = "Unknown Speaker"
+            # --- Resolve speaker identity & write under buffer lock ---
+            with self._buffer_lock:
+                uid: Any = None
+                name: str = "Unknown Speaker"
 
-            if user and not getattr(user, "bot", False) and not (bot_id and user.id == bot_id):
-                uid = user.id
-                name = getattr(user, "display_name", str(user))
-                if ssrc:
-                    self._ssrc_to_uid[ssrc] = uid
-            elif ssrc:
-                if ssrc in self._ssrc_to_uid:
-                    uid = self._ssrc_to_uid[ssrc]
-                    name = self.speaker_names.get(uid, f"Speaker-{ssrc}")
-                else:
-                    if vc:
-                        resolved_id = getattr(vc, "_get_id_from_ssrc", lambda s: None)(ssrc)
-                        if resolved_id:
-                            if bot_id and resolved_id == bot_id:
-                                return
-                            guild = getattr(vc, "guild", None)
-                            member = guild.get_member(resolved_id) if guild else None
-                            if member:
-                                if getattr(member, "bot", False):
+                if user and not getattr(user, "bot", False) and not (bot_id and user.id == bot_id):
+                    uid = user.id
+                    name = getattr(user, "display_name", str(user))
+                    if ssrc:
+                        self._ssrc_to_uid[ssrc] = uid
+                elif ssrc:
+                    if ssrc in self._ssrc_to_uid:
+                        uid = self._ssrc_to_uid[ssrc]
+                        name = self.speaker_names.get(uid, f"Speaker-{ssrc}")
+                    else:
+                        if vc:
+                            resolved_id = getattr(vc, "_get_id_from_ssrc", lambda s: None)(ssrc)
+                            if resolved_id:
+                                if bot_id and resolved_id == bot_id:
                                     return
-                                uid = member.id
-                                name = member.display_name
-                            else:
-                                uid = resolved_id
-                                name = f"User-{resolved_id}"
-                            self._ssrc_to_uid[ssrc] = uid
+                                guild = getattr(vc, "guild", None)
+                                member = guild.get_member(resolved_id) if guild else None
+                                if member:
+                                    if getattr(member, "bot", False):
+                                        return
+                                    uid = member.id
+                                    name = member.display_name
+                                else:
+                                    uid = resolved_id
+                                    name = f"User-{resolved_id}"
+                                self._ssrc_to_uid[ssrc] = uid
 
-                if not uid:
-                    uid = f"ssrc_{ssrc}"
-                    name = f"Speaker-{ssrc}"
-            else:
-                return
+                    if not uid:
+                        uid = f"ssrc_{ssrc}"
+                        name = f"Speaker-{ssrc}"
+                else:
+                    return
 
-            # Merge any provisional ssrc_* buffer into resolved uid buffer
-            if ssrc:
-                provisional_key = f"ssrc_{ssrc}"
-                if provisional_key in self.speaker_buffers and uid != provisional_key:
-                    prev_audio = self.speaker_buffers.pop(provisional_key, bytearray())
-                    self.speaker_names.pop(provisional_key, None)
-                    self.speaker_chunks.pop(provisional_key, None)
-                    prev_peak = self.speaker_peaks.pop(provisional_key, 0)
-                    prev_speech = self.speaker_has_speech.pop(provisional_key, False)
-                    if uid not in self.speaker_buffers:
-                        self.speaker_buffers[uid] = bytearray()
-                        self.speaker_names[uid] = name
-                        self.speaker_chunks[uid] = 0
-                    self.speaker_buffers[uid] = prev_audio + self.speaker_buffers[uid]
-                    self.speaker_peaks[uid] = max(self.speaker_peaks.get(uid, 0), prev_peak)
-                    self.speaker_has_speech[uid] = self.speaker_has_speech.get(uid, False) or prev_speech
+                # Merge any provisional ssrc_* buffer into resolved uid buffer
+                if ssrc:
+                    provisional_key = f"ssrc_{ssrc}"
+                    if provisional_key in self.speaker_buffers and uid != provisional_key:
+                        prev_audio = self.speaker_buffers.pop(provisional_key, bytearray())
+                        self.speaker_names.pop(provisional_key, None)
+                        self.speaker_chunks.pop(provisional_key, None)
+                        prev_peak = self.speaker_peaks.pop(provisional_key, 0)
+                        prev_speech = self.speaker_has_speech.pop(provisional_key, False)
+                        if uid not in self.speaker_buffers:
+                            self.speaker_buffers[uid] = bytearray()
+                            self.speaker_names[uid] = name
+                            self.speaker_chunks[uid] = 0
+                        self.speaker_buffers[uid] = prev_audio + self.speaker_buffers[uid]
+                        self.speaker_peaks[uid] = max(self.speaker_peaks.get(uid, 0), prev_peak)
+                        self.speaker_has_speech[uid] = self.speaker_has_speech.get(uid, False) or prev_speech
 
-            if uid not in self.speaker_buffers:
-                self.speaker_buffers[uid] = bytearray()
-                self.speaker_names[uid] = name
-                self.speaker_chunks[uid] = 0
+                if uid not in self.speaker_buffers:
+                    self.speaker_buffers[uid] = bytearray()
+                    self.speaker_names[uid] = name
+                    self.speaker_chunks[uid] = 0
 
-            now = time.time()
-            self.speaker_buffers[uid].extend(downsampled)
-            self.speaker_chunks[uid] += 1
-            self.speaker_peaks[uid] = max(self.speaker_peaks.get(uid, 0), peak_amp)
-            if peak_amp >= 200 or rms_amp >= 50:
-                self.speaker_has_speech[uid] = True
-            self.speaker_last_active[uid] = now
-            if uid not in self.speaker_buffer_start:
-                self.speaker_buffer_start[uid] = now
-            self.decoded_frames += 1
-            self.total_pcm_bytes += len(downsampled)
+                now = time.time()
+                self.speaker_buffers[uid].extend(downsampled)
+                self.speaker_chunks[uid] += 1
+                self.speaker_peaks[uid] = max(self.speaker_peaks.get(uid, 0), peak_amp)
+                if peak_amp >= 200 or rms_amp >= 50:
+                    self.speaker_has_speech[uid] = True
+                self.speaker_last_active[uid] = now
+                if uid not in self.speaker_buffer_start:
+                    self.speaker_buffer_start[uid] = now
+                self.decoded_frames += 1
+                self.total_pcm_bytes += len(downsampled)
         except Exception:
             return
 
@@ -799,55 +802,59 @@ class MeetingAudioSink(AudioSinkBase):
         Returns list of (uid, speaker_name, pcm_bytes, chunk_start_time) and clears those bytes from RAM.
         """
         now = time.time()
-        ready: list[tuple[Any, str, bytes, float]] = []
+        candidates: list[tuple[Any, str, bytes, float, bool]] = []
         min_bytes = int(16000 * 2 * 0.6)  # at least 0.6s of audio
         max_bytes = int(16000 * 2 * max_chunk_duration)
 
-        for uid, buf in list(self.speaker_buffers.items()):
-            buf_len = len(buf)
-            if buf_len < min_bytes:
-                continue
-
-            last_active = self.speaker_last_active.get(uid, now)
-            silence_duration = now - last_active
-
-            if silence_duration >= pause_threshold or buf_len >= max_bytes:
-                chunk_pcm = bytes(buf)
-                buf.clear()
-                has_speech = self.speaker_has_speech.pop(uid, False)
-                chunk_start = self.speaker_buffer_start.get(uid, last_active)
-                self.speaker_buffer_start[uid] = now
-                name = self.speaker_names.get(uid, f"Speaker-{uid}")
-
-                chunk_peak, chunk_rms = self._pcm_peak_and_rms(chunk_pcm)
-
-                # If no speech energy was detected (pure fan/mic noise), discard without calling API
-                if not has_speech and (chunk_peak < 220 or chunk_rms < 50):
+        with self._buffer_lock:
+            for uid, buf in list(self.speaker_buffers.items()):
+                buf_len = len(buf)
+                if buf_len < min_bytes:
                     continue
 
-                ready.append((uid, name, chunk_pcm, chunk_start))
+                last_active = self.speaker_last_active.get(uid, now)
+                silence_duration = now - last_active
+
+                if silence_duration >= pause_threshold or buf_len >= max_bytes:
+                    chunk_pcm = bytes(buf)
+                    buf.clear()
+                    has_speech = self.speaker_has_speech.pop(uid, False)
+                    chunk_start = self.speaker_buffer_start.get(uid, last_active)
+                    self.speaker_buffer_start[uid] = now
+                    name = self.speaker_names.get(uid, f"Speaker-{uid}")
+                    candidates.append((uid, name, chunk_pcm, chunk_start, has_speech))
+
+        ready: list[tuple[Any, str, bytes, float]] = []
+        for uid, name, chunk_pcm, chunk_start, has_speech in candidates:
+            chunk_peak, chunk_rms = self._pcm_peak_and_rms(chunk_pcm)
+            if not has_speech and (chunk_peak < 220 or chunk_rms < 50):
+                continue
+            ready.append((uid, name, chunk_pcm, chunk_start))
 
         return ready
 
     def flush_all_remaining_chunks(self) -> list[tuple[Any, str, bytes, float]]:
         """Flush any remaining buffered audio at meeting conclusion, filtering ambient silence."""
         now = time.time()
-        ready: list[tuple[Any, str, bytes, float]] = []
+        candidates: list[tuple[Any, str, bytes, float, bool]] = []
         min_bytes = int(16000 * 2 * 0.4)
-        for uid, buf in list(self.speaker_buffers.items()):
-            if len(buf) >= min_bytes:
-                chunk_pcm = bytes(buf)
-                buf.clear()
-                has_speech = self.speaker_has_speech.pop(uid, False)
-                chunk_start = self.speaker_buffer_start.get(uid, self.speaker_last_active.get(uid, now))
-                name = self.speaker_names.get(uid, f"Speaker-{uid}")
+        with self._buffer_lock:
+            for uid, buf in list(self.speaker_buffers.items()):
+                if len(buf) >= min_bytes:
+                    chunk_pcm = bytes(buf)
+                    buf.clear()
+                    has_speech = self.speaker_has_speech.pop(uid, False)
+                    chunk_start = self.speaker_buffer_start.get(uid, self.speaker_last_active.get(uid, now))
+                    name = self.speaker_names.get(uid, f"Speaker-{uid}")
+                    candidates.append((uid, name, chunk_pcm, chunk_start, has_speech))
+                else:
+                    buf.clear()
 
-                chunk_peak, chunk_rms = self._pcm_peak_and_rms(chunk_pcm)
-
-                if has_speech or (chunk_peak >= 220 and chunk_rms >= 50):
-                    ready.append((uid, name, chunk_pcm, chunk_start))
-            else:
-                buf.clear()
+        ready: list[tuple[Any, str, bytes, float]] = []
+        for uid, name, chunk_pcm, chunk_start, has_speech in candidates:
+            chunk_peak, chunk_rms = self._pcm_peak_and_rms(chunk_pcm)
+            if has_speech or (chunk_peak >= 220 and chunk_rms >= 50):
+                ready.append((uid, name, chunk_pcm, chunk_start))
         return ready
 
     def cleanup(self) -> None:
@@ -860,16 +867,17 @@ class MeetingAudioSink(AudioSinkBase):
 
     def destroy(self) -> None:
         """Explicitly clear memory buffers, peaks, and maps after transcription is complete."""
-        self.speaker_buffers.clear()
-        self.speaker_names.clear()
-        self.speaker_chunks.clear()
-        self.speaker_peaks.clear()
-        self.speaker_last_active.clear()
-        self.speaker_buffer_start.clear()
-        self.speaker_has_speech.clear()
-        self._ssrc_to_uid.clear()
-        self._opus_decoders.clear()
-        self._ratecv_states.clear()
+        with self._buffer_lock:
+            self.speaker_buffers.clear()
+            self.speaker_names.clear()
+            self.speaker_chunks.clear()
+            self.speaker_peaks.clear()
+            self.speaker_last_active.clear()
+            self.speaker_buffer_start.clear()
+            self.speaker_has_speech.clear()
+            self._ssrc_to_uid.clear()
+            self._opus_decoders.clear()
+            self._ratecv_states.clear()
 
 
 @dataclass
@@ -945,8 +953,10 @@ class MeetingCog(commands.Cog, name="Meeting"):
 
         for guild_id, session in list(self._sessions.items()):
             if getattr(session, "is_scheduled", False) and not session.is_processing:
+                sched_end_dt = getattr(session, "schedule_end_dt", None)
                 sched_end = getattr(session, "schedule_end_time", "")
-                if sched_end and curr_hm >= sched_end:
+                ended = (now_ist >= sched_end_dt) if sched_end_dt is not None else bool(sched_end and curr_hm >= sched_end)
+                if ended:
                     logger.info(f"Guild {guild_id}: Scheduled meeting end time {sched_end} reached. Wrapping up...")
                     active_s = self._sessions.pop(guild_id, None)
                     if active_s:
@@ -1098,6 +1108,18 @@ class MeetingCog(commands.Cog, name="Meeting"):
             )
             setattr(new_session, "is_scheduled", True)
             setattr(new_session, "schedule_end_time", schedule["end_time"])
+            try:
+                now_ist = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
+                s_h, s_m = map(int, str(schedule["start_time"]).split(":"))
+                e_h, e_m = map(int, str(schedule["end_time"]).split(":"))
+                end_dt = now_ist.replace(hour=e_h, minute=e_m, second=0, microsecond=0)
+                if (e_h, e_m) <= (s_h, s_m) and (now_ist.hour, now_ist.minute) >= (s_h, s_m):
+                    end_dt += timedelta(days=1)
+                elif end_dt <= now_ist:
+                    end_dt += timedelta(days=1)
+                setattr(new_session, "schedule_end_dt", end_dt)
+            except Exception as dt_err:
+                logger.debug(f"Guild {guild.id}: schedule_end_dt parse notice: {dt_err}")
             new_session.monitor_task = asyncio.create_task(self._live_session_monitor(new_session))
             self._sessions[guild.id] = new_session
 

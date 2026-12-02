@@ -122,7 +122,7 @@ class MeetingRepository(BaseRepository):
         return await self.fetch_all(query)
 
     async def delete_schedule(self, schedule_id: int, guild_id: int) -> bool:
-        """Delete a schedule entry."""
-        query = "DELETE FROM meeting_schedules WHERE id = $1 AND guild_id = $2;"
-        await self.execute(query, schedule_id, guild_id)
-        return True
+        """Delete a schedule entry and return True only if a row was actually removed."""
+        query = "DELETE FROM meeting_schedules WHERE id = $1 AND guild_id = $2 RETURNING id;"
+        row = await self.fetch_one(query, schedule_id, guild_id)
+        return row is not None

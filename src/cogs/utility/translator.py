@@ -25,18 +25,31 @@ class ShareTranslationView(discord.ui.View):
 
     @discord.ui.button(label="Share to Channel", style=discord.ButtonStyle.secondary, emoji="📢")
     async def share_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not interaction.channel or not hasattr(interaction.channel, "send"):
+            await interaction.response.send_message("Cannot share in this channel.", ephemeral=True)
+            return
+        if interaction.guild and isinstance(interaction.user, discord.Member) and isinstance(interaction.channel, discord.abc.GuildChannel):
+            perms = interaction.channel.permissions_for(interaction.user)
+            if not perms.send_messages:
+                await interaction.response.send_message("You lack `Send Messages` permission in this channel.", ephemeral=True)
+                return
+
         container = KyroContainer(accent_color=None)
         container.add_section(
             content=(
                 f"### Translation ({self.target_lang_name})\n"
-                f"> {self.translated_text}"
+                f"> {self.translated_text[:3500]}"
             )
         )
         container.add_separator(divider=True)
         container.add_field("Original Author", self.original_author.mention, inline=True)
         container.add_field("Shared By", interaction.user.mention, inline=True)
 
-        await interaction.channel.send(embed=container.to_embed())
+        try:
+            await interaction.channel.send(embed=container.to_embed())
+        except (discord.Forbidden, discord.HTTPException):
+            await interaction.response.send_message("Missing permissions to post in this channel.", ephemeral=True)
+            return
         button.disabled = True
         button.label = "Shared"
         await interaction.response.edit_message(view=self)

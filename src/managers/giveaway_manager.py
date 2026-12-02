@@ -147,26 +147,39 @@ class GiveawayManager:
     async def toggle_participant(self, giveaway_id: int, user_id: int) -> tuple[bool, str, int]:
         """
         Atomically add or remove a participant from a giveaway.
-        Returns: (success: bool, action: 'entered' | 'left', total_entries: int)
+        Returns: (success: bool, action: 'entered' | 'left' | 'ended', total_entries: int)
         """
-        # Check existing entry
-        existing = await self.db.fetch_one(
-            "SELECT 1 FROM giveaway_participants WHERE giveaway_id = $1 AND user_id = $2;",
-            giveaway_id,
-            user_id,
-        )
+        async with self._lock:
+            gw_msg_id = self._id_to_message_id.get(giveaway_id)
+            gw = self._active_giveaways.get(gw_msg_id) if gw_msg_id else None
+            if gw and gw.get("is_ended"):
+                count = await self.get_participant_count(giveaway_id)
+                return False, "ended", count
 
-        if existing:
-            # Withdraw user
-            await self.db.execute(
-                "DELETE FROM giveaway_participants WHERE giveaway_id = $1 AND user_id = $2;",
+            # Verify active status in DB if not in cache or ending
+            if not gw:
+                row = await self.db.fetch_one(
+                    "SELECT is_ended FROM giveaways WHERE id = $1;",
+                    giveaway_id,
+                )
+                if not row or row.get("is_ended"):
+                    return False, "ended", 0
+
+            existing = await self.db.fetch_one(
+                "SELECT 1 FROM giveaway_participants WHERE giveaway_id = $1 AND user_id = $2;",
                 giveaway_id,
                 user_id,
             )
-            count = await self.get_participant_count(giveaway_id)
-            return True, "left", count
-        else:
-            # Enter user
+
+            if existing:
+                await self.db.execute(
+                    "DELETE FROM giveaway_participants WHERE giveaway_id = $1 AND user_id = $2;",
+                    giveaway_id,
+                    user_id,
+                )
+                count = await self.get_participant_count(giveaway_id)
+                return True, "left", count
+
             await self.db.execute(
                 """
                 INSERT INTO giveaway_participants (giveaway_id, user_id)

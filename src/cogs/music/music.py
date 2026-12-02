@@ -344,21 +344,23 @@ class Music(commands.Cog):
             if player and player.voice_client and player.voice_client.channel == before.channel:
                 human_listeners = [m for m in before.channel.members if not m.bot]
                 if len(human_listeners) == 0:
-                    # Auto-pause playback if playing
+                    was_auto_paused = False
+                    # Auto-pause playback if currently playing (never steal manual pause state)
                     if player.is_playing:
                         player.pause()
-                        player._was_paused_for_empty_vc = True
+                        was_auto_paused = True
                         await player.update_controller_message(force=True)
 
                     # Check 24/7 mode
                     if getattr(player, "is_247", False):
+                        player._was_paused_for_empty_vc = was_auto_paused
                         logger.info(f"Voice channel #{before.channel.name} empty, but 24/7 active. Paused and staying connected.")
                         return
 
                     # 24/7 is OFF: start 2-minute countdown timer silently (no spam in chat)
                     logger.info(f"Voice channel #{before.channel.name} empty. Starting 2-minute disconnect countdown.")
                     player.cancel_empty_vc_timer(auto_resume=False)
-                    player._was_paused_for_empty_vc = True
+                    player._was_paused_for_empty_vc = was_auto_paused
 
                     player._empty_vc_task = asyncio.create_task(
                         self._empty_vc_timeout_worker(player, before.channel, timeout=120)

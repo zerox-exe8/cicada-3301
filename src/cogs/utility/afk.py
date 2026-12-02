@@ -163,10 +163,19 @@ class AFKCog(commands.Cog, name="AFK"):
                 guild_id = int(row["guild_id"])
                 raw_created = row.get("created_at")
                 if isinstance(raw_created, datetime.datetime):
-                    created_at = raw_created
+                    created_at = (
+                        raw_created.replace(tzinfo=datetime.timezone.utc)
+                        if raw_created.tzinfo is None
+                        else raw_created
+                    )
                 elif isinstance(raw_created, str):
                     try:
-                        created_at = datetime.datetime.fromisoformat(raw_created)
+                        parsed_dt = datetime.datetime.fromisoformat(raw_created)
+                        created_at = (
+                            parsed_dt.replace(tzinfo=datetime.timezone.utc)
+                            if parsed_dt.tzinfo is None
+                            else parsed_dt
+                        )
                     except Exception:
                         created_at = discord.utils.utcnow()
                 else:
@@ -355,7 +364,7 @@ class AFKCog(commands.Cog, name="AFK"):
                 name="afk_db_delete",
             )
 
-            # Check and deliver pending AFK notes / voice mails
+            # Fetch pending AFK notes without deleting until the card is ready to send
             pending_notes = []
             try:
                 pending_notes = await self.bot.db.fetch_all(
@@ -363,12 +372,6 @@ class AFKCog(commands.Cog, name="AFK"):
                     author_id,
                     guild_id,
                 )
-                if pending_notes:
-                    await self.bot.db.execute(
-                        "DELETE FROM user_afk_notes WHERE target_user_id = $1 AND guild_id = $2;",
-                        author_id,
-                        guild_id,
-                    )
             except Exception as e:
                 logger.debug(f"Failed to fetch AFK notes: {e}")
 
@@ -376,7 +379,12 @@ class AFKCog(commands.Cog, name="AFK"):
             e_reg = getattr(self.bot, "custom_emojis", None)
             heart_dot = e_reg.get("heart_dot", "") if e_reg else ""
             dot_str = f"{heart_dot} " if heart_dot else ""
-            elapsed_seconds = max((now - afk_data.created_at).total_seconds(), 0.0)
+            created_dt = (
+                afk_data.created_at.replace(tzinfo=datetime.timezone.utc)
+                if afk_data.created_at.tzinfo is None
+                else afk_data.created_at
+            )
+            elapsed_seconds = max((now - created_dt).total_seconds(), 0.0)
             duration_str = format_duration(elapsed_seconds)
 
             raw_reason = afk_data.reason.strip() if afk_data.reason else ""
@@ -407,6 +415,12 @@ class AFKCog(commands.Cog, name="AFK"):
 
             try:
                 await send_container_response(message.channel, container)
+                if pending_notes:
+                    await self.bot.db.execute(
+                        "DELETE FROM user_afk_notes WHERE target_user_id = $1 AND guild_id = $2;",
+                        author_id,
+                        guild_id,
+                    )
             except Exception as e:
                 logger.debug(f"Failed to send AFK welcome back notice: {e}")
 
@@ -415,6 +429,10 @@ class AFKCog(commands.Cog, name="AFK"):
         # ----------------------------------------------------
         if message.mentions:
             now_ts = time.time()
+            if len(self._mention_cooldowns) > 1000:
+                self._mention_cooldowns = {
+                    k: ts for k, ts in self._mention_cooldowns.items() if now_ts - ts < 60.0
+                }
             for mentioned_user in message.mentions:
                 if mentioned_user.id == author_id or mentioned_user.bot:
                     continue

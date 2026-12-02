@@ -173,6 +173,9 @@ class ReloadCog(commands.Cog, name="Developer-Reload"):
             target = (module_name or "").strip().lower()
 
             if target in ("pull", "git"):
+                if not await self.bot.is_owner(ctx.author):
+                    await ctx.send_error("Permission Denied", "Only the bot owner can pull updates from Git.")
+                    return
                 await self.git_pull(ctx)
                 return
 
@@ -186,10 +189,12 @@ class ReloadCog(commands.Cog, name="Developer-Reload"):
                 reloaded = []
                 failed = []
 
+                reloaded_exts: list[str] = []
                 for ext in all_exts:
                     try:
                         await self._reload_or_load(ext)
                         reloaded.append(ext.split(".")[-1])
+                        reloaded_exts.append(ext)
                     except Exception as e:
                         failed.append(f"{ext.split('.')[-1]}: {e}")
 
@@ -197,7 +202,7 @@ class ReloadCog(commands.Cog, name="Developer-Reload"):
 
                 # summarize cogs by category
                 cats: dict[str, int] = {}
-                for ext in reloaded:
+                for ext in reloaded_exts:
                     parts = ext.split(".")
                     cat = parts[2].title() if len(parts) > 2 else "Core"
                     cats[cat] = cats.get(cat, 0) + 1

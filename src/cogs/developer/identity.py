@@ -18,6 +18,7 @@ from src.core.config import Config
 from src.core.context import CustomContext
 from src.managers.permission_manager import is_developer
 from src.utils.containers import KyroContainer, send_container_response
+from src.utils.image_tools import download_image_bytes
 
 if TYPE_CHECKING:
     from src.core.bot import KyroBot
@@ -93,13 +94,12 @@ class BotEditView(discord.ui.View):
 
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.get(img_url) as resp:
-                    if resp.status != 200:
-                        err_card = KyroContainer(accent_color=None)
-                        err_card.add_text(f"**Error:** Could not download image (HTTP {resp.status}).")
-                        await send_container_response(interaction.channel, err_card)
-                        return
-                    img_bytes = await resp.read()
+                img_bytes = await download_image_bytes(img_url, session)
+            if not img_bytes:
+                err_card = KyroContainer(accent_color=None)
+                err_card.add_text("**Error:** Invalid, private, or unreachable image URL.")
+                await send_container_response(interaction.channel, err_card)
+                return
 
             await self.bot.user.edit(avatar=img_bytes)
             success_card = KyroContainer(accent_color=None)
@@ -166,13 +166,12 @@ class BotEditView(discord.ui.View):
 
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.get(img_url) as resp:
-                    if resp.status != 200:
-                        err_card = KyroContainer(accent_color=None)
-                        err_card.add_text(f"**Error:** Could not download banner image (HTTP {resp.status}).")
-                        await send_container_response(interaction.channel, err_card)
-                        return
-                    img_bytes = await resp.read()
+                img_bytes = await download_image_bytes(img_url, session)
+            if not img_bytes:
+                err_card = KyroContainer(accent_color=None)
+                err_card.add_text("**Error:** Invalid, private, or unreachable banner URL.")
+                await send_container_response(interaction.channel, err_card)
+                return
 
             await self.bot.user.edit(banner=img_bytes)
             success_card = KyroContainer(accent_color=None)
@@ -384,11 +383,10 @@ class IdentityCog(commands.Cog, name="Developer-Identity"):
 
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.get(img_url) as resp:
-                    if resp.status != 200:
-                        await ctx.send_error(f"Failed to fetch image: HTTP {resp.status}")
-                        return
-                    img_bytes = await resp.read()
+                img_bytes = await download_image_bytes(img_url, session)
+            if not img_bytes:
+                await ctx.send_error("Failed to fetch image: invalid, private, or unreachable URL.")
+                return
 
             await self.bot.user.edit(avatar=img_bytes)
             container = KyroContainer(accent_color=None)
@@ -428,11 +426,10 @@ class IdentityCog(commands.Cog, name="Developer-Identity"):
 
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.get(img_url) as resp:
-                    if resp.status != 200:
-                        await ctx.send_error(f"Failed to fetch image: HTTP {resp.status}")
-                        return
-                    img_bytes = await resp.read()
+                img_bytes = await download_image_bytes(img_url, session)
+            if not img_bytes:
+                await ctx.send_error("Failed to fetch banner image: invalid, private, or unreachable URL.")
+                return
 
             await self.bot.user.edit(banner=img_bytes)
             container = KyroContainer(accent_color=None)

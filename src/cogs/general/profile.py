@@ -135,7 +135,8 @@ class Profile(commands.Cog):
             logger.error(f"Failed to resolve live audio status in profile: {e}", exc_info=True)
 
         if live_audio_title:
-            link_str = f"[{live_audio_title}]({live_audio_url})" if live_audio_url else f"`{live_audio_title}`"
+            safe_title = live_audio_title.replace("[", "(").replace("]", ")")
+            link_str = f"[{safe_title}]({live_audio_url})" if live_audio_url else f"`{live_audio_title}`"
             author_str = f" by `{live_audio_author}`" if live_audio_author else ""
             vc_str = f" in `{live_audio_vc}`" if live_audio_vc else ""
             listening_str = f"{link_str}{author_str}{vc_str}"

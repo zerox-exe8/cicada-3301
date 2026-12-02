@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime
 import logging
 from pathlib import Path
 
@@ -111,7 +112,7 @@ class KyroBot(commands.Bot):
         self.cache: MicrosecondCache = MicrosecondCache()
 
         self.session: aiohttp.ClientSession | None = None
-        self.start_time: discord.datetime = discord.utils.utcnow()
+        self.start_time: datetime.datetime = discord.utils.utcnow()
 
         # Centralized Domain Service Registry (Decoupled Architecture)
         from src.core.services import ServiceRegistry
@@ -269,6 +270,9 @@ class KyroBot(commands.Bot):
         if hasattr(self, "sentinel") and self.sentinel:
             self.sentinel.stop()
 
+        if self._rotate_presence.is_running():
+            self._rotate_presence.cancel()
+
         if self.session:
             await self.session.close()
 
@@ -305,7 +309,13 @@ class KyroBot(commands.Bot):
         try:
             app_info = await self.application_info()
             if app_info.team:
-                self.owner_ids = {m.id for m in app_info.team.members}
+                allowed_roles = {discord.TeamMemberRole.admin, discord.TeamMemberRole.developer}
+                self.owner_ids = {
+                    m.id
+                    for m in app_info.team.members
+                    if getattr(m, "membership_state", None) == discord.TeamMembershipState.accepted
+                    and getattr(m, "role", None) in allowed_roles
+                }
             else:
                 self.owner_id = app_info.owner.id
             logger.info("Application owner credentials cached in memory.")
@@ -358,5 +368,5 @@ class KyroBot(commands.Bot):
                     await player.stop()
                 except Exception as stop_err:
                     logger.debug(f"Guild remove stop player notice: {stop_err}")
-                music_cog.controller._players.pop(guild.id, None)
+                music_cog.controller.players.pop(guild.id, None)
 

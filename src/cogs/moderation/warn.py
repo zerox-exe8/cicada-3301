@@ -180,6 +180,20 @@ class WarnCog(commands.Cog):
             await send_container_response(ctx, container)
             return
 
+        warned_uid = int(row["user_id"])
+        if warned_uid == ctx.author.id and not ctx.author.guild_permissions.administrator:
+            await ctx.send_error("Only administrators can delete their own warnings.")
+            return
+        target_member = ctx.guild.get_member(warned_uid)
+        if (
+            target_member
+            and ctx.author.id != ctx.guild.owner_id
+            and target_member.id != ctx.author.id
+            and target_member.top_role >= ctx.author.top_role
+        ):
+            await ctx.send_error("You cannot delete warnings for a member with an equal or higher role.")
+            return
+
         await self.bot.db.execute(
             "DELETE FROM guild_warns WHERE id = ? AND guild_id = ?;",
             warn_id,

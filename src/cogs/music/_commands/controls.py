@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Optional
 import discord
 from discord.ext import commands
 
+from src.core.lavalink import err_text
 from src.utils.containers import KyroContainer, send_container_response
 
 if TYPE_CHECKING:
@@ -189,11 +190,19 @@ async def execute_jump(cog: Music, ctx: commands.Context, index: int) -> None:
         target_track = player.queue[0]
 
     try:
-        await player.skip()
+        jumped_ok = await player.skip()
     except Exception as e:
-        logger.warning(f"Guild {ctx.guild.id}: jump failed: {type(e).__name__}: {e}")
+        err_msg = err_text(e)
+        logger.warning(f"Guild {ctx.guild.id}: jump failed: {err_msg}")
         container = KyroContainer(accent_color=None)
-        container.add_text(f"**Could not jump:** `{e}`\n> Please try again in a moment.")
+        container.add_text(f"**Could not jump:** `{err_msg}`\n> Please try again in a moment.")
+        await send_container_response(ctx, container)
+        return
+
+    if jumped_ok is False:
+        detail = getattr(player, "_last_play_error", None) or "Lavalink player update timed out."
+        container = KyroContainer(accent_color=None)
+        container.add_text(f"**Could not jump:** `{detail}`\n> Please try again in a moment.")
         await send_container_response(ctx, container)
         return
 

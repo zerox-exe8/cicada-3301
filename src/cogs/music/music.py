@@ -598,6 +598,7 @@ class Music(commands.Cog):
     )
     async def skip(self, ctx: CustomContext) -> None:
         """Skip currently playing track."""
+        await self._defer_interaction(ctx)
         await execute_skip(self, ctx)
 
     @commands.hybrid_command(
@@ -787,8 +788,14 @@ class Music(commands.Cog):
         handled = False
         if hasattr(self, "agent") and self.agent:
             handled = await self.agent.handle_command_error(ctx, orig_err)
-        if not handled:
-            raise error
+        if handled:
+            try:
+                setattr(ctx, "_handled_by_cog", True)
+                setattr(orig_err, "_handled_by_cog", True)
+            except (AttributeError, TypeError) as mark_err:
+                logger.debug(f"Could not mark handled command context: {mark_err}")
+            return
+        raise error
 
     async def cog_app_command_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
         """Universal shield for all slash music commands across all servers."""
@@ -802,8 +809,14 @@ class Music(commands.Cog):
         handled = False
         if hasattr(self, "agent") and self.agent:
             handled = await self.agent.handle_command_error(interaction, orig_err)
-        if not handled:
-            raise error
+        if handled:
+            try:
+                setattr(interaction, "_handled_by_cog", True)
+                setattr(orig_err, "_handled_by_cog", True)
+            except (AttributeError, TypeError) as mark_err:
+                logger.debug(f"Could not mark handled interaction: {mark_err}")
+            return
+        raise error
 
 
 async def setup(bot: KyroBot) -> None:

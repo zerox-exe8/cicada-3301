@@ -33,10 +33,12 @@ class ErrorHandler(commands.Cog):
         self, ctx: commands.Context, error: commands.CommandError
     ) -> None:
         """Handle errors occurring during text/hybrid prefix command execution."""
-        if hasattr(ctx.command, "on_error"):
+        if hasattr(ctx.command, "on_error") or getattr(ctx, "_handled_by_cog", False):
             return
 
         error = getattr(error, "original", error)
+        if getattr(error, "_handled_by_cog", False):
+            return
 
         if isinstance(error, commands.CommandNotFound):
             return
@@ -326,7 +328,11 @@ class ErrorHandler(commands.Cog):
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
     ) -> None:
         """Handle errors occurring during application / slash command execution."""
+        if getattr(interaction, "_handled_by_cog", False):
+            return
         error = getattr(error, "original", error)
+        if getattr(error, "_handled_by_cog", False):
+            return
         if isinstance(error, discord.NotFound) and getattr(error, "code", None) == 10062:
             logger.debug("Expired slash/autocomplete interaction (10062) ignored.")
             return

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import discord
 
+from src.core.lavalink import err_text
 from src.utils.containers import KyroContainer, send_container_response
 from src.utils.tasks import create_tracked_task
 
@@ -159,11 +160,30 @@ class MusicControlView(discord.ui.View):
             await send_container_response(interaction, c, ephemeral=True)
             return
 
-        create_tracked_task(player.skip(), name="view_skip")
+        create_tracked_task(self._run_view_skip(interaction, player), name="view_skip")
         try:
             await interaction.delete_original_response()
         except Exception as del_err:
             logger.debug(f"Music view delete original response notice: {del_err}")
+
+    async def _run_view_skip(self, interaction: discord.Interaction, player: Any) -> None:
+        """Execute button-triggered skip cleanly with ephemeral user fallback on error."""
+        err_detail: Optional[str] = None
+        try:
+            ok = await player.skip()
+        except Exception as exc:
+            err_detail = err_text(exc)
+            logger.warning(f"View skip error: {err_detail}")
+            ok = False
+
+        if ok is False:
+            detail = err_detail or getattr(player, "_last_play_error", None) or "Audio engine timed out."
+            c = KyroContainer()
+            c.add_section(content=f"**Skip Notice**\n> Could not start the next track: `{detail}`")
+            try:
+                await send_container_response(interaction, c, ephemeral=True)
+            except Exception as send_err:
+                logger.debug(f"View skip error notice: {send_err}")
 
     @discord.ui.button(
         label="Vol -",

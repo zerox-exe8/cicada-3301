@@ -13,6 +13,7 @@ import random
 import time
 from typing import TYPE_CHECKING, Any, List, Optional, Set
 
+import aiohttp
 import discord
 import wavelink
 
@@ -23,6 +24,7 @@ from src.core.lavalink import (
     LAVALINK_OP_TIMEOUT,
     LAVALINK_PLAY_TIMEOUT,
     LAVALINK_RESOLVE_TIMEOUT,
+    LavalinkUnavailable,
     close_pool_nodes,
     connect_lavalink_node,
     err_text,
@@ -218,6 +220,7 @@ class GuildPlayer:
         self._is_connecting: bool = False
         # Guard flag indicating that track recovery is in flight
         self._is_recovering: bool = False
+        self._last_play_error: Optional[str] = None
 
     # ── State Properties ──
 
@@ -525,8 +528,51 @@ class GuildPlayer:
 
     # ── Playback Engine ──
 
-    async def play_track(self, track: Track, message_to_edit: Optional[discord.Message] = None) -> None:
+    async def _dispatch_play_with_recovery(self, playable: Any, vol_int: int) -> None:
+        """
+        Dispatch ``voice_client.play`` with a strict timeout and single-shot
+        voice-session re-handshake if Lavalink reports a stale/missing player session.
+        """
+        try:
+            # Bounded: this call talks to the Lavalink REST API (_update_player).
+            # Without a bound it could block for the session's 300s default timeout
+            # and freeze the command (and any lock it holds) for five minutes.
+            await asyncio.wait_for(
+                self.voice_client.play(playable, volume=vol_int, paused=False),
+                timeout=LAVALINK_PLAY_TIMEOUT,
+            )
+        except wavelink.LavalinkException as first_err:
+            err_low = err_text(first_err).lower()
+            status = getattr(first_err, "status", None)
+            session_lost = status == 404 or any(
+                tok in err_low for tok in ("not found", "unknown session", "session", "no player")
+            )
+            me_voice = getattr(getattr(self.guild, "me", None), "voice", None)
+            target_ch = getattr(me_voice, "channel", None) if me_voice else None
+            if not session_lost or not target_ch:
+                raise
+
+            logger.warning(
+                f"Guild {self.guild.id}: Lavalink session stale during _update_player "
+                f"({err_text(first_err)}); attempting single voice re-handshake."
+            )
+            await self.connect_voice(target_ch)
+            if not self.voice_client or not self.voice_client.connected:
+                raise first_err
+            await asyncio.wait_for(
+                self.voice_client.play(playable, volume=vol_int, paused=False),
+                timeout=LAVALINK_PLAY_TIMEOUT,
+            )
+
+    async def play_track(
+        self,
+        track: Track,
+        message_to_edit: Optional[discord.Message] = None,
+        *,
+        notify_on_failure: bool = True,
+    ) -> bool:
         """Stream a track via the dedicated Lavalink node with 0% stutter."""
+        self._last_play_error = None
         # 1. Verify voice connection or attempt fast recovery
         if not self.voice_client or not self.voice_client.connected:
             vc = self.guild.voice_client
@@ -542,15 +588,16 @@ class GuildPlayer:
                     logger.debug(f"Connect voice fallback notice: {conn_err}")
 
         if not self.voice_client or not self.voice_client.connected:
+            self._last_play_error = "Voice client is not connected."
             logger.warning(f"Guild {self.guild.id}: Cannot play, voice client not connected.")
-            if message_to_edit and isinstance(message_to_edit, discord.Message):
+            if notify_on_failure and message_to_edit and isinstance(message_to_edit, discord.Message):
                 err_c = KyroContainer(accent_color=None)
                 err_c.add_text("**Voice Disconnected**\n> Kyro is not connected to a voice channel. Please join a voice channel and use `?play` to start.")
                 try:
                     await edit_container_response(message_to_edit, err_c)
                 except (discord.NotFound, discord.Forbidden, discord.HTTPException) as edit_err:
                     logger.debug(f"Edit message error notice: {edit_err}")
-            return
+            return False
 
         # 2. Direct playable if already attached, otherwise resolve via Lavalink with strict timeout
         playable = getattr(track, "_playable", None)
@@ -565,9 +612,14 @@ class GuildPlayer:
             logger.warning(f"Guild {self.guild.id}: Lavalink could not resolve playable for '{track.title}'. Skipping to next track.")
             next_t = await self.pop_next_track()
             if next_t:
-                await self.play_track(next_t, message_to_edit=message_to_edit)
-            else:
-                self.current = None
+                return await self.play_track(
+                    next_t,
+                    message_to_edit=message_to_edit,
+                    notify_on_failure=notify_on_failure,
+                )
+            self._last_play_error = "The audio source could not be loaded."
+            self.current = None
+            if notify_on_failure:
                 if message_to_edit and isinstance(message_to_edit, discord.Message):
                     err_c = KyroContainer(accent_color=None)
                     err_c.add_text(f"**Failed to Stream Track:** `{track.title}`\n> The audio source could not be loaded. Please try another song.")
@@ -577,8 +629,8 @@ class GuildPlayer:
                         logger.debug(f"Edit stream error notice: {edit_err}")
                 else:
                     await self.send_queue_ended_card()
-                self.schedule_empty_vc_timer()
-            return
+            self.schedule_empty_vc_timer()
+            return False
 
         self.current = track
         self.autoplay_history.add(track.title.lower())
@@ -595,27 +647,41 @@ class GuildPlayer:
         # 3. Start playback on Lavalink node with volume (explicitly unpaused)
         vol_int = int(self.volume * 100)
         try:
-            # Bounded: this call talks to the Lavalink REST API. Without a bound it
-            # could block for the session's 300s default timeout and freeze the
-            # command (and any lock it holds) for five minutes.
-            await asyncio.wait_for(
-                self.voice_client.play(playable, volume=vol_int, paused=False),
-                timeout=LAVALINK_PLAY_TIMEOUT,
-            )
-        except Exception as play_err:
-            logger.error(f"Guild {self.guild.id}: voice_client.play error for '{track.title}': {play_err}")
-            if message_to_edit:
+            await self._dispatch_play_with_recovery(playable, vol_int)
+        except (
+            asyncio.TimeoutError,
+            TimeoutError,
+            wavelink.WavelinkException,
+            aiohttp.ClientError,
+            LavalinkUnavailable,
+            Exception,
+        ) as play_err:
+            err_msg = err_text(play_err)
+            self._last_play_error = err_msg
+            self.current = None
+            self._is_paused = False
+            logger.error(f"Guild {self.guild.id}: voice_client.play error for '{track.title}': {err_msg}")
+            if notify_on_failure:
                 err_c = KyroContainer(accent_color=None)
-                err_c.add_text(f"**Failed to Stream Track:** `{track.title}`\n> Playback dispatch error: `{play_err}`")
-                try:
-                    await edit_container_response(message_to_edit, err_c)
-                except (discord.NotFound, discord.Forbidden, discord.HTTPException) as edit_err:
-                    logger.debug(f"Edit message play error notice: {edit_err}")
-            raise
+                err_c.add_text(f"**Failed to Stream Track:** `{track.title}`\n> Playback dispatch error: `{err_msg}`")
+                if message_to_edit and isinstance(message_to_edit, discord.Message):
+                    try:
+                        await edit_container_response(message_to_edit, err_c)
+                    except (discord.NotFound, discord.Forbidden, discord.HTTPException) as edit_err:
+                        logger.debug(f"Edit message play error notice: {edit_err}")
+                elif self.home_channel:
+                    try:
+                        await send_container_response(self.home_channel, err_c)
+                    except (discord.NotFound, discord.Forbidden, discord.HTTPException) as send_err:
+                        logger.debug(f"Home channel play error notice: {send_err}")
+            if not self.queue:
+                self.schedule_empty_vc_timer()
+            return False
 
         # 4. Send or edit sleek Now Playing card with buttons
         await self.send_now_playing_card(track, message_to_edit=message_to_edit)
         create_tracked_task(self._prefetch_next_track(), name="player_prefetch_playing")
+        return True
 
     # Domains that are NOT direct audio streams — Lavalink can't play their page URLs
     _NON_STREAM_DOMAINS = (
@@ -897,29 +963,61 @@ class GuildPlayer:
         except Exception as e:
             logger.debug(f"Failed to safe-delete message: {e}")
 
-    async def skip(self) -> None:
+    async def skip(self) -> bool:
         """
         Skip the currently playing track.
         Directly pops the next queued track and plays it via Lavalink's native replacement.
+        Returns True if the skip/advance completed cleanly, False on bounded fallback.
         """
+        self._last_play_error = None
         if self.loop_mode == "track":
             self.loop_mode = "off"
 
         target = await self.pop_next_track()
         if target is not None:
-            await self.play_track(target)
-        else:
-            self.current = None
-            if self.voice_client:
-                try:
-                    await asyncio.wait_for(
-                        self.voice_client.skip(force=True),
-                        timeout=LAVALINK_OP_TIMEOUT,
-                    )
-                except Exception as e:
-                    logger.debug(f"Guild {self.guild.id}: voice skip notice: {e}")
-            await self.send_queue_ended_card()
-            self.schedule_empty_vc_timer()
+            try:
+                started = await self.play_track(target, notify_on_failure=False)
+            except (
+                asyncio.TimeoutError,
+                TimeoutError,
+                wavelink.WavelinkException,
+                aiohttp.ClientError,
+                LavalinkUnavailable,
+                Exception,
+            ) as skip_err:
+                self._last_play_error = err_text(skip_err)
+                logger.warning(
+                    f"Guild {self.guild.id}: skip failed starting '{target.title}': {self._last_play_error}"
+                )
+                started = False
+
+            if not started:
+                self.current = None
+                if self.voice_client:
+                    try:
+                        await asyncio.wait_for(
+                            self.voice_client.skip(force=True),
+                            timeout=LAVALINK_OP_TIMEOUT,
+                        )
+                    except Exception as stop_err:
+                        logger.debug(f"Guild {self.guild.id}: fallback voice skip notice: {stop_err}")
+                if not self.queue:
+                    self.schedule_empty_vc_timer()
+                return False
+            return True
+
+        self.current = None
+        if self.voice_client:
+            try:
+                await asyncio.wait_for(
+                    self.voice_client.skip(force=True),
+                    timeout=LAVALINK_OP_TIMEOUT,
+                )
+            except Exception as e:
+                logger.debug(f"Guild {self.guild.id}: voice skip notice: {e}")
+        await self.send_queue_ended_card()
+        self.schedule_empty_vc_timer()
+        return True
 
 
     async def stop(self) -> None:
@@ -1055,7 +1153,10 @@ class GuildPlayer:
                             # Update active Now Playing controller card with recovered track details
                             await self.send_now_playing_card(fallback_trk, message_to_edit=self.controller_message)
                             vol_int = int(self.volume * 100)
-                            await self.voice_client.play(p, volume=vol_int, paused=False)
+                            await asyncio.wait_for(
+                                self.voice_client.play(p, volume=vol_int, paused=False),
+                                timeout=LAVALINK_PLAY_TIMEOUT,
+                            )
                             logger.info(f"Guild {self.guild.id}: Successfully recovered '{curr.title}' via unblocked audio stream.")
                             return
 
@@ -1083,7 +1184,10 @@ class GuildPlayer:
                             self.current = sc_trk
                             await self.send_now_playing_card(sc_trk, message_to_edit=self.controller_message)
                             vol_int = int(self.volume * 100)
-                            await self.voice_client.play(top_sc, volume=vol_int, paused=False)
+                            await asyncio.wait_for(
+                                self.voice_client.play(top_sc, volume=vol_int, paused=False),
+                                timeout=LAVALINK_PLAY_TIMEOUT,
+                            )
                             logger.info(f"Guild {self.guild.id}: Successfully recovered '{curr.title}' via SoundCloud.")
                             return
                     except Exception as sc_err:

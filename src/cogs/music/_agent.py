@@ -6,11 +6,13 @@ import random
 import time
 from typing import TYPE_CHECKING, Any, Optional
 
+import aiohttp
 import discord
 from discord.ext import tasks
 
 from src.core.lavalink import (
     LAVALINK_OP_TIMEOUT,
+    LavalinkUnavailable,
     close_pool_nodes,
     connect_lavalink_node,
     err_text,
@@ -302,7 +304,7 @@ class MusicAgent:
         self._metrics["shielded_errors"] += 1
         guild = getattr(ctx_or_interaction, "guild", None)
         err_type = type(error).__name__
-        err_str = str(error) or err_type
+        err_str = err_text(error)
         err_low = err_str.lower()
 
         logger.warning(
@@ -383,7 +385,13 @@ class MusicAgent:
             action = "Skipped unplayable audio source."
             advice = f"Could not stream this audio track: `{err_str[:120]}`. Please try another song."
 
-        # Case 3: Permission or Capacity Constraints
+        # Case 4: Lavalink REST / network timeout while player state was being updated
+        elif isinstance(error, (asyncio.TimeoutError, TimeoutError, aiohttp.ClientError, LavalinkUnavailable)):
+            title = "Audio Engine Timeout"
+            action = "Aborted stalled Lavalink request cleanly without freezing playback lock."
+            advice = "The audio node took too long to respond while updating playback. Please try again in a moment."
+
+        # Case 5: Permission or Capacity Constraints
         elif isinstance(error, discord.Forbidden) or "permission" in err_low or "is full" in err_low:
             title = "Voice Channel Constraint"
             action = "Verified channel capacity and permission boundaries."

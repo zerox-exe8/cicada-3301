@@ -1,19 +1,23 @@
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 import pytest
+import wavelink
 
 from src.cogs.music._autoplay import NativeSmartAutoplay
 from src.cogs.music._commands import controls
 from src.cogs.music._commands.play import execute_play
 from src.cogs.music._commands.playlist import handle_playlist
+from src.cogs.music._commands.skip import execute_skip
 from src.cogs.music._extractor import NativeExtractor, is_playlist_url, score_candidate
 from src.cogs.music._models import PlaylistResult, PlaylistTrackItem, Track
 from src.cogs.music._player import GuildPlayer
 from src.cogs.music.music import Music
+from src.errors.handler import ErrorHandler
 
 
 def test_is_playlist_url_variants() -> None:
@@ -349,4 +353,150 @@ async def test_autoplay_filters_covers_slowed_and_jukeboxes() -> None:
 
     assert rec is not None
     assert rec.title == "Channa Mereya"
+
+
+@pytest.mark.asyncio
+async def test_skip_handles_update_player_timeout_gracefully() -> None:
+    bot = MagicMock()
+    bot.custom_emojis = None
+    bot.sentinel = MagicMock()
+    vc_ch = SimpleNamespace(id=55, name="MusicVC")
+    bot_member = SimpleNamespace(voice=SimpleNamespace(channel=vc_ch))
+    mock_vc = MagicMock(spec=wavelink.Player)
+    mock_vc.connected = True
+    mock_vc.play = AsyncMock(side_effect=asyncio.TimeoutError())
+    mock_vc.skip = AsyncMock()
+
+    guild = SimpleNamespace(id=101, name="TestGuild", voice_client=mock_vc, me=bot_member)
+    player = GuildPlayer(bot, guild)
+    player.voice_client = mock_vc
+    player.home_channel = None
+    player.send_now_playing_card = AsyncMock()
+    player.schedule_empty_vc_timer = MagicMock()
+
+    old_track = Track(title="Song A", author="Artist", url="https://yt/a", duration=120)
+    next_track = Track(title="Song B", author="Artist", url="https://yt/b", duration=150)
+    next_track._playable = MagicMock()
+    player.current = old_track
+    player.queue = [next_track]
+
+    cog = MagicMock()
+    cog.bot = bot
+    cog.controller.get_player.return_value = player
+
+    ctx = MagicMock()
+    ctx.guild = guild
+    ctx.interaction = None
+    ctx.author = SimpleNamespace(display_name="Tester", voice=SimpleNamespace(channel=vc_ch))
+
+    with (
+        patch("src.cogs.music._commands.skip.check_voice_channel", return_value=(True, None)),
+        patch("src.cogs.music._commands.skip.send_container_response", new=AsyncMock()) as mock_send,
+    ):
+        await execute_skip(cog, ctx)
+
+    assert player.current is None
+    assert "TimeoutError" in (player._last_play_error or "")
+    mock_vc.skip.assert_awaited_once_with(force=True)
+    mock_send.assert_awaited_once()
+    sent_container = mock_send.call_args.args[1]
+    assert "Skipped:" in sent_container.components[0]["content"]
+    assert "TimeoutError" in sent_container.components[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_play_track_recovers_stale_session_once() -> None:
+    bot = MagicMock()
+    vc_ch = SimpleNamespace(id=55, name="MusicVC")
+    bot_member = SimpleNamespace(voice=SimpleNamespace(channel=vc_ch))
+    mock_vc = MagicMock(spec=wavelink.Player)
+    mock_vc.connected = True
+    stale_err = wavelink.LavalinkException(
+        "Player not found",
+        data={
+            "timestamp": 0,
+            "status": 404,
+            "error": "Not Found",
+            "path": "/v4/sessions/test/players/102",
+        },
+    )
+    mock_vc.play = AsyncMock(side_effect=[stale_err, None])
+
+    guild = SimpleNamespace(id=102, name="TestGuild", voice_client=mock_vc, me=bot_member)
+    player = GuildPlayer(bot, guild)
+    player.voice_client = mock_vc
+    player.connect_voice = AsyncMock()
+    player.send_now_playing_card = AsyncMock()
+
+    track = Track(title="Recovered Song", author="Artist", url="https://yt/r", duration=180)
+    track._playable = MagicMock()
+
+    with patch("src.cogs.music._player.create_tracked_task"):
+        started = await player.play_track(track)
+
+    assert started is True
+    player.connect_voice.assert_awaited_once_with(vc_ch)
+    assert mock_vc.play.await_count == 2
+    player.send_now_playing_card.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_execute_skip_catches_unexpected_player_skip_exception() -> None:
+    player = MagicMock()
+    player.is_connected = True
+    player.current = Track(title="Current Track", author="Artist", url="https://yt/c", duration=100)
+    player.skip = AsyncMock(side_effect=asyncio.TimeoutError())
+    player._last_play_error = None
+
+    cog = MagicMock()
+    cog.bot = SimpleNamespace(custom_emojis=None)
+    cog.controller.get_player.return_value = player
+
+    ctx = MagicMock()
+    ctx.guild = SimpleNamespace(id=103)
+    ctx.interaction = None
+
+    with (
+        patch("src.cogs.music._commands.skip.check_voice_channel", return_value=(True, None)),
+        patch("src.cogs.music._commands.skip.send_container_response", new=AsyncMock()) as mock_send,
+    ):
+        await execute_skip(cog, ctx)
+
+    mock_send.assert_awaited_once()
+    sent_text = mock_send.call_args.args[1].components[0]["content"]
+    assert "Current Track" in sent_text
+    assert "TimeoutError" in sent_text
+
+
+@pytest.mark.asyncio
+async def test_music_cog_handled_error_suppresses_sentinel_duplicate() -> None:
+    bot = MagicMock()
+    bot.custom_emojis = None
+    bot.sentinel = MagicMock()
+    bot.add_view = MagicMock()
+    bot.wait_until_ready = AsyncMock()
+
+    with patch("src.cogs.music._agent.MusicAgent._background_sweeper"):
+        cog = Music(bot)
+    try:
+        cog.agent.handle_command_error = AsyncMock(return_value=True)
+        ctx = SimpleNamespace(
+            guild=SimpleNamespace(id=104),
+            command=SimpleNamespace(qualified_name="skip", signature=""),
+            prefix="?",
+            author=SimpleNamespace(display_name="Tester"),
+        )
+        timeout_err = asyncio.TimeoutError()
+
+        await cog.cog_command_error(ctx, timeout_err)
+        assert getattr(ctx, "_handled_by_cog", False) is True
+
+        handler = ErrorHandler(bot)
+        with patch("src.errors.handler.send_container_response", new=AsyncMock()) as mock_send:
+            await handler.on_command_error(ctx, timeout_err)
+
+        bot.sentinel.record_incident.assert_not_called()
+        mock_send.assert_not_called()
+    finally:
+        await cog.cog_unload()
 

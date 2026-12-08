@@ -16,6 +16,8 @@ from src.core.lavalink import (
     close_pool_nodes,
     connect_lavalink_node,
     err_text,
+    is_lavalink_404,
+    is_session_expired_404,
     probe_node,
 )
 from src.utils.containers import KyroContainer
@@ -238,6 +240,49 @@ class MusicAgent:
                     self._node_heal_event.set()
                     self._node_heal_event = None
 
+    async def resync_players_after_node_reset(self) -> int:
+        """
+        Re-attach active or 24/7 guild players to a newly established Lavalink node session.
+        Dispatches per-guild resync tasks concurrently with cooperative yielding so large
+        fleets recover without blocking the event loop or triggering thundering-herd node heals.
+        """
+        controller = getattr(self.music, "controller", None)
+        if not controller or not hasattr(controller, "players"):
+            return 0
+
+        scheduled = 0
+        for idx, (guild_id, player) in enumerate(list(controller.players.items()), start=1):
+            if idx % 10 == 0:
+                await asyncio.sleep(0)
+            guild = getattr(player, "guild", None)
+            if not guild:
+                continue
+            me_voice = getattr(getattr(guild, "me", None), "voice", None)
+            vc_ch = getattr(me_voice, "channel", None) if me_voice else None
+            if vc_ch is None:
+                continue
+            has_work = bool(
+                getattr(player, "current", None) is not None
+                or getattr(player, "is_247", False)
+                or getattr(player, "queue", None)
+            )
+            if not has_work:
+                continue
+
+            scheduled += 1
+            create_tracked_task(
+                player.resync_active_session(
+                    reason="Lavalink node session reset",
+                    session_expired=False,
+                    target_channel=vc_ch,
+                ),
+                name=f"music_resync_guild_{guild_id}",
+            )
+
+        if scheduled:
+            logger.info(f"MusicAgent: Scheduled auto-resync for {scheduled} active voice guild(s).")
+        return scheduled
+
     async def heal_stuck_track(self, guild: discord.Guild, reason: str = "Decoder Stall") -> tuple[bool, str]:
         """Safely unblock a stalled audio buffer and advance the queue."""
         player = self.music.controller.get_player(guild.id)
@@ -356,6 +401,7 @@ class MusicAgent:
             not node
             or getattr(node, "status", None) != wavelink.NodeStatus.CONNECTED
             or isinstance(error, NodeException)
+            or is_session_expired_404(error)
             or ("node is not connected" in err_low)
             or ("no nodes are currently assigned" in err_low)
         )
@@ -364,14 +410,29 @@ class MusicAgent:
         action = "Logged diagnostics and secured audio pipeline."
         advice = "Please try executing the command again."
 
-        # Case 1: Audio engine (Lavalink node) actually dead or unreachable.
+        # Case 1: Audio engine (Lavalink node) actually dead or session expired.
         if node_is_dead:
             title = "Audio Engine Auto-Recovery"
             action = "Triggered single-flight Lavalink node pool re-establishment."
-            advice = "The audio engine is reconnecting. Please retry in a few seconds."
-            create_tracked_task(self.heal_node(), name="music_agent_heal_node")
+            advice = "The audio engine reconnected automatically. Your session is restoring—please retry if needed."
+            create_tracked_task(self.heal_node(force=is_session_expired_404(error)), name="music_agent_heal_node")
 
-        # Case 2: Voice Gateway Connect / Timeout / Channel State Failure.
+        # Case 2: Player-level 404 (player dropped while node is healthy).
+        elif is_lavalink_404(error):
+            title = "Voice Session Auto-Sync"
+            controller = getattr(self.music, "controller", None)
+            player = controller.get_player(guild.id) if (controller and guild) else None
+            if player and hasattr(player, "resync_active_session"):
+                create_tracked_task(
+                    player.resync_active_session(reason="Command 404 recovery"),
+                    name="music_agent_player_404_resync",
+                )
+            elif guild:
+                await self.heal_voice_session(guild, reason=f"Player 404: {err_type}")
+            action = "Refreshed voice player state automatically (queue preserved)."
+            advice = "The voice player was refreshed automatically. Please try again in a moment."
+
+        # Case 3: Voice Gateway Connect / Timeout / Channel State Failure.
         elif is_voice_fault:
             title = "Voice Gateway Auto-Recovery"
             if guild:

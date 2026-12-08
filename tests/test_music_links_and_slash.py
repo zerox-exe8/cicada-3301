@@ -17,6 +17,7 @@ from src.cogs.music._extractor import NativeExtractor, is_playlist_url, score_ca
 from src.cogs.music._models import PlaylistResult, PlaylistTrackItem, Track
 from src.cogs.music._player import GuildPlayer
 from src.cogs.music.music import Music
+from src.core.lavalink import is_lavalink_404, is_session_expired_404, probe_node
 from src.errors.handler import ErrorHandler
 
 
@@ -475,6 +476,7 @@ async def test_music_cog_handled_error_suppresses_sentinel_duplicate() -> None:
     bot.sentinel = MagicMock()
     bot.add_view = MagicMock()
     bot.wait_until_ready = AsyncMock()
+    bot._music_controller = None
 
     with patch("src.cogs.music._agent.MusicAgent._background_sweeper"):
         cog = Music(bot)
@@ -498,5 +500,137 @@ async def test_music_cog_handled_error_suppresses_sentinel_duplicate() -> None:
         bot.sentinel.record_incident.assert_not_called()
         mock_send.assert_not_called()
     finally:
+        await cog.cog_unload()
+
+
+@pytest.mark.asyncio
+async def test_probe_node_detects_404_expired_session() -> None:
+    def _make_resp(status: int) -> MagicMock:
+        resp = MagicMock()
+        resp.status = status
+        resp.read = AsyncMock(return_value=b"")
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=resp)
+        cm.__aexit__ = AsyncMock(return_value=False)
+        return cm
+
+    dead_session = MagicMock()
+    dead_session.closed = False
+    dead_session.get = MagicMock(return_value=_make_resp(404))
+    dead_node = SimpleNamespace(
+        uri="https://ll.example.com",
+        session_id="expired-sess-1",
+        headers={"Authorization": "pass"},
+        _session=dead_session,
+    )
+    assert await probe_node(dead_node, timeout=2.0) is False
+    dead_session.get.assert_called_once()
+    assert "/v4/sessions/expired-sess-1/players" in dead_session.get.call_args.args[0]
+
+    live_session = MagicMock()
+    live_session.closed = False
+    live_session.get = MagicMock(return_value=_make_resp(200))
+    live_node = SimpleNamespace(
+        uri="https://ll.example.com",
+        session_id="live-sess-2",
+        headers={"Authorization": "pass"},
+        _session=live_session,
+    )
+    assert await probe_node(live_node, timeout=2.0) is True
+
+
+def test_lavalink_404_classification_distinguishes_player_and_session() -> None:
+    player_err = wavelink.LavalinkException(
+        "Player not found",
+        data={"timestamp": 0, "status": 404, "error": "Not Found", "path": "/v4/sessions/s1/players/1"},
+    )
+    assert is_lavalink_404(player_err) is True
+    assert is_session_expired_404(player_err) is False
+
+    sess_err = wavelink.LavalinkException(
+        "Unknown session",
+        data={"timestamp": 0, "status": 404, "error": "Not Found", "path": "/v4/sessions/s1/players/1"},
+    )
+    assert is_lavalink_404(sess_err) is True
+    assert is_session_expired_404(sess_err) is True
+
+    track_err = wavelink.LavalinkException(
+        "Track blocked",
+        data={"timestamp": 0, "status": 400, "error": "Bad Request", "path": "/v4/loadtracks"},
+    )
+    assert is_lavalink_404(track_err) is False
+    assert is_session_expired_404(track_err) is False
+
+
+@pytest.mark.asyncio
+async def test_control_404_resyncs_and_resumes_same_position() -> None:
+    bot = MagicMock()
+    vc_ch = SimpleNamespace(id=77, name="VoiceLounge")
+    bot_member = SimpleNamespace(voice=SimpleNamespace(channel=vc_ch))
+
+    mock_vc = MagicMock(spec=wavelink.Player)
+    mock_vc.connected = True
+    mock_vc.position = 42500
+    stale_err = wavelink.LavalinkException(
+        "Player not found",
+        data={"timestamp": 0, "status": 404, "error": "Not Found", "path": "/v4/sessions/s1/players/105"},
+    )
+    mock_vc.pause = AsyncMock(side_effect=stale_err)
+
+    guild = SimpleNamespace(id=105, name="ControlGuild", voice_client=mock_vc, me=bot_member)
+    player = GuildPlayer(bot, guild)
+    player.voice_client = mock_vc
+    player._is_paused = True
+    track = Track(title="Resume Song", author="Artist", url="https://yt/resume", duration=200)
+    track._playable = MagicMock()
+    player.current = track
+    player.connect_voice = AsyncMock()
+    player.play_track = AsyncMock(return_value=True)
+
+    await player._run_control_with_404_heal("pause", mock_vc.pause(True))
+
+    player.connect_voice.assert_awaited_once_with(vc_ch)
+    player.play_track.assert_awaited_once()
+    call_kwargs = player.play_track.call_args.kwargs
+    assert call_kwargs["start_ms"] == 42500
+    assert call_kwargs["paused"] is True
+
+
+@pytest.mark.asyncio
+async def test_node_ready_unresumed_and_ws_closed_auto_resync() -> None:
+    bot = MagicMock()
+    bot.custom_emojis = None
+    bot.add_view = MagicMock()
+    bot.wait_until_ready = AsyncMock()
+    bot._music_controller = None
+
+    with patch("src.cogs.music._agent.MusicAgent._background_sweeper"):
+        cog = Music(bot)
+
+    try:
+        cog.agent.resync_players_after_node_reset = AsyncMock(return_value=1)
+
+        with patch("src.cogs.music.music.create_tracked_task") as mock_task:
+            await cog.on_wavelink_node_ready(SimpleNamespace(resumed=False, session_id="new-s1", node=MagicMock()))
+            mock_task.assert_called_once()
+            coro = mock_task.call_args.args[0]
+            coro.close()
+
+        vc_ch = SimpleNamespace(id=88, name="Stage")
+        guild = SimpleNamespace(id=106, me=SimpleNamespace(voice=SimpleNamespace(channel=vc_ch)))
+        player = GuildPlayer(bot, guild)
+        player.current = Track(title="Live Song", author="Artist", url="https://yt/live", duration=180)
+        cog.controller.players[106] = player
+
+        with patch("src.cogs.music.music.create_tracked_task") as mock_task:
+            await cog.on_wavelink_websocket_closed(SimpleNamespace(player=SimpleNamespace(guild=guild), code=4006))
+            mock_task.assert_called_once()
+            mock_task.call_args.args[0].close()
+
+        with patch("src.cogs.music.music.create_tracked_task") as mock_task:
+            await cog.on_wavelink_websocket_closed(SimpleNamespace(player=SimpleNamespace(guild=guild), code=4014))
+            mock_task.assert_not_called()
+    finally:
+        cog.controller.players.pop(106, None)
         await cog.cog_unload()
 

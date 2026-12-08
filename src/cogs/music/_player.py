@@ -28,6 +28,8 @@ from src.core.lavalink import (
     close_pool_nodes,
     connect_lavalink_node,
     err_text,
+    is_lavalink_404,
+    is_session_expired_404,
     probe_node,
 )
 from src.utils.containers import KyroContainer, edit_container_response, send_container_response
@@ -221,6 +223,11 @@ class GuildPlayer:
         # Guard flag indicating that track recovery is in flight
         self._is_recovering: bool = False
         self._last_play_error: Optional[str] = None
+        # Playback position tracking for seamless same-second auto-heal resume
+        self._playback_started_at: Optional[float] = None
+        self._playback_offset_ms: int = 0
+        self._self_healing_session: bool = False
+        self._heal_session_lock: asyncio.Lock = asyncio.Lock()
 
     # ── State Properties ──
 
@@ -424,12 +431,14 @@ class GuildPlayer:
                     except Exception as e:
                         logger.error(f"On-demand Lavalink node connect error: {err_text(e)}")
 
-                # ── Node REST health probe ──
-                # Only probe if node status is not already CONNECTED
-                if node is not None and getattr(node, "status", None) != wavelink.NodeStatus.CONNECTED:
+                # ── Node REST + Session health probe ──
+                # Even when `node.status == CONNECTED`, a node restart or idle timeout
+                # invalidates its `session_id` (`/v4/sessions/{id}/players` returns 404).
+                # Verify live REST + session health before creating a player on a dead session.
+                if node is not None:
                     if not await self._probe_lavalink_node(node):
                         logger.warning(
-                            f"Guild {self.guild.id}: Lavalink REST API is not responsive, "
+                            f"Guild {self.guild.id}: Lavalink REST/session unhealthy, "
                             "re-establishing the node before connecting."
                         )
                         agent = getattr(self.bot, "_music_agent", None)
@@ -528,39 +537,141 @@ class GuildPlayer:
 
     # ── Playback Engine ──
 
-    async def _dispatch_play_with_recovery(self, playable: Any, vol_int: int) -> None:
+    # ── Position & Self-Healing Helpers ──
+
+    def current_position_ms(self) -> int:
+        """Return approximate current track position in milliseconds for seamless resume."""
+        vc = self.voice_client or getattr(self.guild, "voice_client", None)
+        if vc is not None:
+            raw_pos = getattr(vc, "position", None)
+            if isinstance(raw_pos, (int, float)) and not isinstance(raw_pos, bool) and raw_pos > 0:
+                return max(0, int(raw_pos))
+        pos_ms = int(getattr(self, "_playback_offset_ms", 0) or 0)
+        started_at = getattr(self, "_playback_started_at", None)
+        if not getattr(self, "_is_paused", False) and started_at is not None:
+            pos_ms += int(max(0.0, time.monotonic() - started_at) * 1000)
+        return max(0, pos_ms)
+
+    async def resync_active_session(
+        self,
+        *,
+        reason: str = "Lavalink 404 recovery",
+        session_expired: bool = False,
+        target_channel: Optional[Any] = None,
+    ) -> bool:
         """
-        Dispatch ``voice_client.play`` with a strict timeout and single-shot
-        voice-session re-handshake if Lavalink reports a stale/missing player session.
+        Silently rebuild this guild's Lavalink player/session after a 404 or socket drop,
+        preserving queue, volume, paused state, and exact track position without user errors.
+        """
+        if getattr(self, "_self_healing_session", False):
+            return False
+
+        async with self._heal_session_lock:
+            self._self_healing_session = True
+            try:
+                me_voice = getattr(getattr(self.guild, "me", None), "voice", None)
+                channel = target_channel or (getattr(me_voice, "channel", None) if me_voice else None)
+                if channel is None:
+                    vc_existing = self.voice_client or getattr(self.guild, "voice_client", None)
+                    channel = getattr(vc_existing, "channel", None) if vc_existing else None
+
+                if channel is None:
+                    logger.debug(f"Guild {self.guild.id}: Skipping 404 resync ({reason}); bot not in VC.")
+                    return False
+
+                resume_track = self.current
+                resume_pos_ms = self.current_position_ms() if resume_track else 0
+                was_paused = bool(self.is_paused)
+                if resume_track and resume_track.duration > 0:
+                    max_ms = max(0, (int(resume_track.duration) * 1000) - 2000)
+                    resume_pos_ms = min(resume_pos_ms, max_ms)
+
+                logger.warning(
+                    f"Guild {self.guild.id}: Auto-healing Lavalink session ({reason}, "
+                    f"session_expired={session_expired}, pos_ms={resume_pos_ms})..."
+                )
+
+                self.preserve_queue_on_disconnect = True
+                if session_expired:
+                    agent = getattr(self.bot, "_music_agent", None)
+                    if agent is not None:
+                        await agent.heal_node(force=True)
+
+                await self.connect_voice(channel)
+                if not self.voice_client or not self.voice_client.connected:
+                    return False
+
+                # Idle or 24/7 with no track playing: connection itself is now healed
+                if not resume_track:
+                    return True
+
+                started = await self.play_track(
+                    resume_track,
+                    message_to_edit=self.controller_message,
+                    notify_on_failure=False,
+                    start_ms=resume_pos_ms,
+                    paused=was_paused,
+                )
+                return started
+            except Exception as heal_err:
+                logger.warning(
+                    f"Guild {self.guild.id}: Auto-heal session resync failed ({reason}): {err_text(heal_err)}"
+                )
+                return False
+            finally:
+                self._self_healing_session = False
+
+    async def _dispatch_play_with_recovery(
+        self,
+        playable: Any,
+        vol_int: int,
+        *,
+        start_ms: int = 0,
+        paused: bool = False,
+    ) -> None:
+        """
+        Dispatch ``voice_client.play`` with a strict timeout and automatic recovery
+        when Lavalink returns HTTP 404 (Player Not Found or Session Expired).
         """
         try:
             # Bounded: this call talks to the Lavalink REST API (_update_player).
             # Without a bound it could block for the session's 300s default timeout
             # and freeze the command (and any lock it holds) for five minutes.
             await asyncio.wait_for(
-                self.voice_client.play(playable, volume=vol_int, paused=False),
+                self.voice_client.play(
+                    playable,
+                    start=max(0, int(start_ms)),
+                    volume=vol_int,
+                    paused=paused,
+                ),
                 timeout=LAVALINK_PLAY_TIMEOUT,
             )
         except wavelink.LavalinkException as first_err:
-            err_low = err_text(first_err).lower()
-            status = getattr(first_err, "status", None)
-            session_lost = status == 404 or any(
-                tok in err_low for tok in ("not found", "unknown session", "session", "no player")
-            )
             me_voice = getattr(getattr(self.guild, "me", None), "voice", None)
             target_ch = getattr(me_voice, "channel", None) if me_voice else None
-            if not session_lost or not target_ch:
+            if not is_lavalink_404(first_err) or not target_ch:
                 raise
 
+            session_expired = is_session_expired_404(first_err)
             logger.warning(
-                f"Guild {self.guild.id}: Lavalink session stale during _update_player "
-                f"({err_text(first_err)}); attempting single voice re-handshake."
+                f"Guild {self.guild.id}: Lavalink 404 during _update_player "
+                f"({err_text(first_err)}, session_expired={session_expired}); attempting auto-heal."
             )
+            if session_expired:
+                agent = getattr(self.bot, "_music_agent", None)
+                if agent is not None:
+                    await agent.heal_node(force=True)
+
             await self.connect_voice(target_ch)
             if not self.voice_client or not self.voice_client.connected:
                 raise first_err
             await asyncio.wait_for(
-                self.voice_client.play(playable, volume=vol_int, paused=False),
+                self.voice_client.play(
+                    playable,
+                    start=max(0, int(start_ms)),
+                    volume=vol_int,
+                    paused=paused,
+                ),
                 timeout=LAVALINK_PLAY_TIMEOUT,
             )
 
@@ -570,6 +681,8 @@ class GuildPlayer:
         message_to_edit: Optional[discord.Message] = None,
         *,
         notify_on_failure: bool = True,
+        start_ms: int = 0,
+        paused: bool = False,
     ) -> bool:
         """Stream a track via the dedicated Lavalink node with 0% stutter."""
         self._last_play_error = None
@@ -641,13 +754,20 @@ class GuildPlayer:
             self._autoplay_last_artist = norm_artist
             self._autoplay_same_artist_count = 1 if norm_artist else 0
         self._was_paused_for_empty_vc = False
-        self._is_paused = False
+        self._is_paused = bool(paused)
+        self._playback_offset_ms = max(0, int(start_ms))
+        self._playback_started_at = None if paused else time.monotonic()
         self.cancel_empty_vc_timer(auto_resume=False)
 
-        # 3. Start playback on Lavalink node with volume (explicitly unpaused)
+        # 3. Start playback on Lavalink node with volume
         vol_int = int(self.volume * 100)
         try:
-            await self._dispatch_play_with_recovery(playable, vol_int)
+            await self._dispatch_play_with_recovery(
+                playable,
+                vol_int,
+                start_ms=start_ms,
+                paused=paused,
+            )
         except (
             asyncio.TimeoutError,
             TimeoutError,
@@ -660,6 +780,8 @@ class GuildPlayer:
             self._last_play_error = err_msg
             self.current = None
             self._is_paused = False
+            self._playback_offset_ms = 0
+            self._playback_started_at = None
             logger.error(f"Guild {self.guild.id}: voice_client.play error for '{track.title}': {err_msg}")
             if notify_on_failure:
                 err_c = KyroContainer(accent_color=None)
@@ -928,15 +1050,42 @@ class GuildPlayer:
         except Exception as e:
             logger.debug(f"Bounded Lavalink call failed: {type(e).__name__}: {e}")
 
+    async def _run_control_with_404_heal(self, action: str, coro: Any) -> None:
+        """
+        Execute a Lavalink control REST call (pause, resume, volume) under a strict deadline.
+        If Lavalink responds 404 (Player/Session lost), transparently resync the session
+        and resume the active track at its current timestamp.
+        """
+        try:
+            await asyncio.wait_for(coro, timeout=LAVALINK_OP_TIMEOUT)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            if is_lavalink_404(e) or isinstance(e, wavelink.NodeException):
+                logger.warning(
+                    f"Guild {self.guild.id}: Control '{action}' hit Lavalink fault ({err_text(e)}); auto-healing..."
+                )
+                await self.resync_active_session(
+                    reason=f"{action} fault",
+                    session_expired=is_session_expired_404(e) or isinstance(e, wavelink.NodeException),
+                )
+            else:
+                logger.debug(f"Bounded Lavalink '{action}' call failed: {type(e).__name__}: {e}")
+
     def pause(self) -> bool:
         """Pause playback."""
         if self.voice_client and self.current and not self.is_paused:
+            self._playback_offset_ms = self.current_position_ms()
+            self._playback_started_at = None
             self._is_paused = True
             try:
                 self.voice_client._paused = True
             except (AttributeError, TypeError) as attr_err:
                 logger.debug(f"Voice client internal paused attr notice: {attr_err}")
-            create_tracked_task(self._bounded_node_call(self.voice_client.pause(True)), name="player_pause_node")
+            create_tracked_task(
+                self._run_control_with_404_heal("pause", self.voice_client.pause(True)),
+                name="player_pause_node",
+            )
             return True
         return False
 
@@ -944,11 +1093,15 @@ class GuildPlayer:
         """Resume playback."""
         if self.voice_client and (self.is_paused or getattr(self.voice_client, "paused", False)):
             self._is_paused = False
+            self._playback_started_at = time.monotonic()
             try:
                 self.voice_client._paused = False
             except (AttributeError, TypeError) as attr_err:
                 logger.debug(f"Voice client internal paused attr notice: {attr_err}")
-            create_tracked_task(self._bounded_node_call(self.voice_client.pause(False)), name="player_resume_node")
+            create_tracked_task(
+                self._run_control_with_404_heal("resume", self.voice_client.pause(False)),
+                name="player_resume_node",
+            )
             self._was_paused_for_empty_vc = False
             return True
         return False
@@ -1031,6 +1184,8 @@ class GuildPlayer:
         self._autoplay_same_artist_count = 0
         self._was_paused_for_empty_vc = False
         self._is_paused = False
+        self._playback_offset_ms = 0
+        self._playback_started_at = None
 
         if self.voice_client:
             # Mark this as a self-initiated disconnect so the matching
@@ -1060,7 +1215,10 @@ class GuildPlayer:
         clamped = max(0, min(150, volume_percent))
         self.volume = clamped / 100.0
         if self.voice_client:
-            create_tracked_task(self._bounded_node_call(self.voice_client.set_volume(clamped)), name="player_set_volume")
+            create_tracked_task(
+                self._run_control_with_404_heal("volume", self.voice_client.set_volume(clamped)),
+                name="player_set_volume",
+            )
         return clamped
 
     def set_loop_mode(self, mode: Optional[str] = None) -> str:

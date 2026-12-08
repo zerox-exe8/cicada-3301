@@ -180,12 +180,66 @@ class Music(commands.Cog):
         # Note: Do NOT call player.on_track_end here; Lavalink emits TrackEndEvent to conclude stuck playback.
 
     @commands.Cog.listener()
+    async def on_wavelink_node_ready(self, payload: Any) -> None:
+        """Resync active players cleanly whenever Lavalink opens a fresh un-resumed session."""
+        resumed = bool(getattr(payload, "resumed", False))
+        session_id = getattr(payload, "session_id", "unknown")
+        node = getattr(payload, "node", None)
+        node_id = getattr(node, "identifier", "default")
+        logger.info(f"Lavalink node ready ({node_id}, resumed={resumed}, session={session_id})")
+        if not resumed and hasattr(self, "agent") and self.agent:
+            create_tracked_task(
+                self.agent.resync_players_after_node_reset(),
+                name="music_resync_node_ready",
+            )
+
+    @commands.Cog.listener()
     async def on_wavelink_node_closed(self, node: Any, disconnected: Any) -> None:
         """Invoked when Lavalink node drops connection."""
         node_id = getattr(node, "identifier", "default")
         logger.warning(f"Lavalink node closed: {node_id}")
         if hasattr(self, "agent") and self.agent:
-            create_tracked_task(self.agent.heal_node(), name="music_heal_node")
+            create_tracked_task(self.agent.heal_node(force=True), name="music_heal_node")
+
+    @commands.Cog.listener()
+    async def on_wavelink_websocket_closed(self, payload: Any) -> None:
+        """Recover transparently when Discord drops the voice websocket without kicking the bot."""
+        player_obj = getattr(payload, "player", None)
+        guild = getattr(player_obj, "guild", None) if player_obj else None
+        if not guild:
+            return
+
+        code = int(getattr(payload, "code", 0) or 0)
+        # Code 4014 = Bot was explicitly disconnected/kicked from the voice channel.
+        if code == 4014:
+            return
+
+        player = self.controller.get_player(guild.id)
+        if not player:
+            return
+        if getattr(player, "_is_connecting", False):
+            return
+        if time.monotonic() < getattr(player, "_disconnect_expected_until", 0.0):
+            return
+
+        me_voice = getattr(getattr(guild, "me", None), "voice", None)
+        vc_ch = getattr(me_voice, "channel", None) if me_voice else None
+        if vc_ch is None:
+            return
+
+        if player.current is not None or getattr(player, "is_247", False) or player.queue:
+            logger.warning(
+                f"Guild {guild.id}: Discord voice socket closed (code={code}) while still in #{vc_ch.name}; "
+                "scheduling silent auto-resync."
+            )
+            create_tracked_task(
+                player.resync_active_session(
+                    reason=f"Discord voice socket {code}",
+                    session_expired=False,
+                    target_channel=vc_ch,
+                ),
+                name=f"music_ws_close_heal_{guild.id}",
+            )
 
     @commands.Cog.listener()
     async def on_wavelink_track_end(self, payload: Any) -> None:

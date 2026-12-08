@@ -86,6 +86,26 @@ def err_text(exc: BaseException) -> str:
     return f"{name}: {text}"
 
 
+def is_lavalink_404(exc: BaseException) -> bool:
+    """Return True if an exception represents a Lavalink REST HTTP 404 (missing player/session)."""
+    if getattr(exc, "status", None) == 404:
+        return True
+    if not isinstance(exc, wavelink.LavalinkException):
+        return False
+    low = err_text(exc).lower()
+    return "status=404" in low or "not found" in low or "unknown session" in low
+
+
+def is_session_expired_404(exc: BaseException) -> bool:
+    """Return True specifically when Lavalink reports the entire node session ID is missing/expired."""
+    if not is_lavalink_404(exc):
+        return False
+    low = err_text(exc).lower()
+    if "unknown session" in low or "session not found" in low:
+        return True
+    return "session" in low and "player" not in low
+
+
 # Built-in fallbacks removed for privacy & security: no unconfigured routing to third-party community nodes
 BUILTIN_LAVALINK_FALLBACKS: list[tuple[str, str]] = []
 
@@ -317,9 +337,17 @@ async def probe_node(
     if session is None or getattr(session, "closed", False):
         return False
 
-    # `/v4/info` is the Lavalink v4 information endpoint (`/v4/version` does not
-    # exist in v4 and answers 404).
-    uri = f"{getattr(target, 'uri', '')}/v4/info"
+    # Check active session validity when the node exposes a session_id.
+    # Lavalink v4 `/v4/info` stays HTTP 200 even after a node restart or session expiry,
+    # while `/v4/sessions/{id}/players` immediately reveals 404 Unknown Session.
+    base_uri = str(getattr(target, "uri", "")).rstrip("/")
+    session_id = getattr(target, "session_id", None)
+    has_live_session = isinstance(session_id, str) and bool(session_id.strip())
+    uri = (
+        f"{base_uri}/v4/sessions/{session_id.strip()}/players"
+        if has_live_session
+        else f"{base_uri}/v4/info"
+    )
 
     # `Node.headers` asserts that a client is attached, which is not the case for
     # a node that never finished connecting. Fall back to an empty header set:
@@ -330,13 +358,15 @@ async def probe_node(
     except Exception:
         headers = {}
 
-    async def _probe() -> None:
+    async def _probe() -> bool:
         async with session.get(uri, headers=headers) as resp:
             await resp.read()
+            if has_live_session and resp.status == 404:
+                return False
+            return resp.status < 500
 
     try:
-        await asyncio.wait_for(_probe(), timeout=timeout)
-        return True
+        return await asyncio.wait_for(_probe(), timeout=timeout)
     except Exception:
         return False
 

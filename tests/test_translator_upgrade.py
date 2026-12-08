@@ -12,6 +12,7 @@ from src.cogs.utility.translator import (
     LanguageSelect,
     TranslationInteractiveView,
     Translator,
+    _extract_message_text,
 )
 from src.managers.translator_manager import (
     LANGUAGE_NAMES,
@@ -61,7 +62,7 @@ def test_discord_token_masking_and_chunking() -> None:
 
 
 @pytest.mark.asyncio
-async def test_translator_manager_lru_hinglish_and_channel_controls() -> None:
+async def test_translator_manager_non_ai_chain_and_channel_controls() -> None:
     mgr = TranslatorManager(_mock_db())
 
     # Disable channel toggle test
@@ -73,23 +74,46 @@ async def test_translator_manager_lru_hinglish_and_channel_controls() -> None:
     assert await mgr.toggle_disabled_channel(10, 200) is False
     assert mgr.is_translator_allowed(10, 200) is True
 
-    # GTX primary + LRU cache deduplication
-    gtx_mock = AsyncMock(return_value=("Hello world", "hi"))
-    with patch.object(mgr, "_translate_with_gtx", gtx_mock):
+    # Tier 1 non-AI (`clients5_single`) + L1 LRU cache hit (no Gemini called)
+    c5_single = AsyncMock(return_value=("Hello world", "hi"))
+    gem_mock = AsyncMock(return_value=("ShouldNotRun", "hi"))
+    with (
+        patch.object(mgr, "_translate_with_clients5_single", c5_single),
+        patch.object(mgr, "_translate_with_gemini", gem_mock),
+    ):
         r1 = await mgr.translate("नमस्ते दुनिया", "en")
         r2 = await mgr.translate("नमस्ते दुनिया", "en")
     assert r1 == ("Hello world", "hi")
     assert r2 == ("Hello world", "hi")
-    assert gtx_mock.await_count == 1
+    assert c5_single.await_count == 1
+    assert gem_mock.await_count == 0
+    assert mgr.get_cached("नमस्ते दुनिया", "en") == ("Hello world", "hi")
 
-    # Hinglish routes via Gemini when key exists, otherwise falls back to Hindi GTX
-    gem_mock = AsyncMock(return_value=("Bhai sab badhiya hai", "en"))
-    with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=False), patch.object(
-        mgr, "_translate_with_gemini", gem_mock
+    # Full non-AI fallback chain: clients5_single fails -> clients5_compact fails -> gtx fails -> MyMemory succeeds (0 AI!)
+    with (
+        patch.dict(os.environ, {"GEMINI_API_KEY": ""}, clear=False),
+        patch.object(mgr, "_translate_with_clients5_single", AsyncMock(return_value=None)),
+        patch.object(mgr, "_translate_with_clients5_compact", AsyncMock(return_value=None)),
+        patch.object(mgr, "_translate_with_gtx", AsyncMock(return_value=None)),
+        patch.object(mgr, "_translate_with_mymemory", AsyncMock(return_value=("Hola mundo", "en"))) as mm_mock,
+    ):
+        r_chain = await mgr.translate("Hello world", "es")
+    assert r_chain == ("Hola mundo", "en")
+    assert mm_mock.await_count == 1
+
+    # Hinglish works purely via non-AI `clients5_single(want_romanized=True)` without calling Gemini
+    c5_rm = AsyncMock(return_value=("bhai sab badhiya hai", "en"))
+    gem_hinglish = AsyncMock(return_value=("AI fallback", "en"))
+    with (
+        patch.dict(os.environ, {"GEMINI_API_KEY": ""}, clear=False),
+        patch.object(mgr, "_translate_with_clients5_single", c5_rm),
+        patch.object(mgr, "_translate_with_gemini", gem_hinglish),
     ):
         rh = await mgr.translate("Everything is great brother", "hinglish")
-    assert rh == ("Bhai sab badhiya hai", "en")
-    assert gem_mock.await_count == 1
+    assert rh == ("bhai sab badhiya hai", "en")
+    assert c5_rm.await_count == 1
+    assert c5_rm.call_args.kwargs.get("want_romanized") is True
+    assert gem_hinglish.await_count == 0
 
     await mgr.close()
 
@@ -131,13 +155,28 @@ async def test_translator_cog_registration_prefix_reply_and_dropdown_switch() ->
     select = next(item for item in view.children if isinstance(item, LanguageSelect))
     assert len(select.options) == len(LANGUAGE_NAMES) == 22
 
-    # Anyone (even user id 888) can switch the language dropdown cleanly
-    bot.translator_mgr.translate = AsyncMock(return_value=("नमस्ते दुनिया", "en"))  # type: ignore[method-assign]
+    # Other user (id=888) CANNOT hijack requester's (id=3) dropdown
     select._values = ["hi"]
+    stranger_inter = MagicMock()
+    stranger_inter.guild = SimpleNamespace(id=1)
+    stranger_inter.channel_id = 2
+    stranger_inter.user = SimpleNamespace(id=888, display_name="OtherUser")
+    stranger_inter.response = MagicMock()
+    stranger_inter.response.send_message = AsyncMock()
+    with patch("src.cogs.utility.translator.edit_container_response", new=AsyncMock()) as mock_blocked_edit:
+        await select.callback(stranger_inter)
+
+    stranger_inter.response.send_message.assert_awaited_once()
+    assert stranger_inter.response.send_message.call_args.kwargs["ephemeral"] is True
+    assert mock_blocked_edit.await_count == 0
+    assert view.current_lang == "es"
+
+    # Requester (id=3) switches language cleanly (uncached -> defers + edits)
+    bot.translator_mgr.translate = AsyncMock(return_value=("नमस्ते दुनिया", "en"))  # type: ignore[method-assign]
     inter = MagicMock()
     inter.guild = SimpleNamespace(id=1)
     inter.channel_id = 2
-    inter.user = SimpleNamespace(id=888, display_name="AnotherMember")
+    inter.user = SimpleNamespace(id=3, display_name="Vishu")
     inter.response = MagicMock()
     inter.response.defer = AsyncMock()
     with patch("src.cogs.utility.translator.edit_container_response", new=AsyncMock()) as mock_edit:
@@ -147,6 +186,31 @@ async def test_translator_cog_registration_prefix_reply_and_dropdown_switch() ->
     assert mock_edit.await_count == 1
     assert view.current_lang == "hi"
     assert view.current_translation == "नमस्ते दुनिया"
+
+    # L1 cache hit skips defer() for single-step instant switch
+    bot.translator_mgr.get_cached = MagicMock(return_value=("Hola mundo", "en"))  # type: ignore[method-assign]
+    select._values = ["es"]
+    cached_inter = MagicMock()
+    cached_inter.guild = SimpleNamespace(id=1)
+    cached_inter.channel_id = 2
+    cached_inter.user = SimpleNamespace(id=3, display_name="Vishu")
+    cached_inter.response = MagicMock()
+    cached_inter.response.defer = AsyncMock()
+    with patch("src.cogs.utility.translator.edit_container_response", new=AsyncMock()) as mock_cached_edit:
+        await select.callback(cached_inter)
+
+    cached_inter.response.defer.assert_not_awaited()
+    assert mock_cached_edit.await_count == 1
+    assert view.current_lang == "es"
+    bot.translator_mgr.get_cached = MagicMock(return_value=None)  # type: ignore[method-assign]
+
+    # Embed-only message extraction fallback
+    embed_msg = SimpleNamespace(
+        clean_content="",
+        embeds=[SimpleNamespace(title="Server Update", description="Maintenance finished")],
+    )
+    assert "Server Update" in _extract_message_text(embed_msg)
+    assert "Maintenance finished" in _extract_message_text(embed_msg)
 
     # Plain prefixless `tl` on reply works without double-triggering
     target_msg = SimpleNamespace(

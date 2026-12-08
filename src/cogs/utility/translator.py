@@ -21,6 +21,20 @@ from src.utils.containers import KyroContainer, edit_container_response, send_co
 logger = logging.getLogger("Kyro.Cogs.Translator")
 
 
+def _extract_message_text(message: discord.Message) -> str:
+    """Extract clean text from message content or fallback to embedded text."""
+    text = (getattr(message, "clean_content", None) or "").strip()
+    if text:
+        return text
+    parts: list[str] = []
+    for emb in getattr(message, "embeds", None) or []:
+        if getattr(emb, "title", None):
+            parts.append(str(emb.title).strip())
+        if getattr(emb, "description", None):
+            parts.append(str(emb.description).strip())
+    return "\n".join(p for p in parts if p).strip()
+
+
 def _format_quote_block(text: str, limit: int = 3300) -> str:
     """Format multiline text cleanly as a Discord blockquote."""
     clipped = (text or "").strip()[:limit]
@@ -53,10 +67,10 @@ def build_translation_container(
         meta_parts.append(f"[Original Message]({source_jump_url})")
 
     footer_note = "-# Switch language using the menu below"
-    if is_public:
-        footer_note += " • Anyone can change language"
     if requester is not None:
-        footer_note += f" • Requested by {requester.display_name}"
+        footer_note += f" • Controlled by {requester.display_name}"
+    elif is_public:
+        footer_note += " • Public translation card"
 
     container = KyroContainer(accent_color=None)
     container.add_section(
@@ -103,6 +117,14 @@ class LanguageSelect(discord.ui.Select):
         if view is None:
             return
 
+        if view.requester is not None and interaction.user.id != view.requester.id:
+            await interaction.response.send_message(
+                f"Only <@{view.requester.id}> can switch languages on this card. "
+                "Reply with `tl` or run `?tl` to get your own translator card!",
+                ephemeral=True,
+            )
+            return
+
         selected_lang = self.values[0]
         if interaction.guild and not view.bot.translator_mgr.is_translator_allowed(
             interaction.guild.id, interaction.channel_id
@@ -113,11 +135,15 @@ class LanguageSelect(discord.ui.Select):
             )
             return
 
-        await interaction.response.defer()
-        translated_text, detected_lang = await view.bot.translator_mgr.translate(
-            view.source_text,
-            selected_lang,
-        )
+        cached = view.bot.translator_mgr.get_cached(view.source_text, selected_lang)
+        if cached is not None:
+            translated_text, detected_lang = cached
+        else:
+            await interaction.response.defer()
+            translated_text, detected_lang = await view.bot.translator_mgr.translate(
+                view.source_text,
+                selected_lang,
+            )
         view.current_lang = selected_lang
         view.current_translation = translated_text or view.source_text
         view.detected_lang = detected_lang
@@ -394,7 +420,20 @@ class Translator(commands.Cog):
         if not target_lang:
             target_lang = suggest_default_target(source_text, server_default=server_default)
 
-        translated_text, detected_lang = await self.bot.translator_mgr.translate(source_text, target_lang)
+        cached = self.bot.translator_mgr.get_cached(source_text, target_lang)
+        if cached is not None:
+            translated_text, detected_lang = cached
+        else:
+            typing_target = (
+                getattr(dispatch_target, "channel", dispatch_target)
+                if not isinstance(dispatch_target, discord.Interaction)
+                else None
+            )
+            if isinstance(typing_target, discord.abc.Messageable):
+                async with typing_target.typing():
+                    translated_text, detected_lang = await self.bot.translator_mgr.translate(source_text, target_lang)
+            else:
+                translated_text, detected_lang = await self.bot.translator_mgr.translate(source_text, target_lang)
         view = TranslationInteractiveView(
             bot=self.bot,
             source_text=source_text,
@@ -493,7 +532,7 @@ class Translator(commands.Cog):
         target_msg = await self._resolve_replied_message(message)
         if not target_msg:
             return
-        source_text = target_msg.clean_content.strip()
+        source_text = _extract_message_text(target_msg)
         if not source_text:
             return
 
@@ -605,7 +644,7 @@ class Translator(commands.Cog):
             await interaction.response.send_message(blocked, ephemeral=True)
             return
 
-        text = message.clean_content.strip()
+        text = _extract_message_text(message)
         if not text:
             await interaction.response.send_message("This message contains no readable text to translate.", ephemeral=True)
             return
@@ -664,7 +703,7 @@ class Translator(commands.Cog):
             return
 
         if replied_msg:
-            replied_text = replied_msg.clean_content.strip()
+            replied_text = _extract_message_text(replied_msg)
             if not replied_text:
                 card = KyroContainer(accent_color=None)
                 card.add_text("**That message has no readable text to translate.**")

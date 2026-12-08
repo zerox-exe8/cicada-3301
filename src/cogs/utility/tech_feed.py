@@ -12,7 +12,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from src.core.context import CustomContext
-from src.managers.tech_manager import CATEGORY_BADGES, TechStory, validate_url_live
+from src.managers.tech_manager import TechStory, validate_url_live
 from src.utils.containers import (
     KyroContainer,
     edit_container_response,

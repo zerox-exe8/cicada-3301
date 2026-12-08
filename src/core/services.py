@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from src.core.bot import KyroBot
@@ -35,7 +35,6 @@ class ServiceRegistry:
         from src.managers.log_manager import LogManager
         from src.managers.media_manager import MediaManager
         from src.managers.permission_manager import PermissionManager
-        from src.managers.premium_manager import PremiumManager
         from src.managers.sticky_manager import StickyManager
         from src.managers.system_manager import SystemManager
         from src.managers.tech_manager import TechNewsManager
@@ -49,7 +48,6 @@ class ServiceRegistry:
         self.blacklist: BlacklistManager = BlacklistManager(db)
         self.system: SystemManager = SystemManager(db)
         self.log: LogManager = LogManager(db)
-        self.premium: PremiumManager = PremiumManager(db)
         self.embed: EmbedManager = EmbedManager(db)
         self.event: EventManager = EventManager(db)
         self.ticket: TicketManager = TicketManager(db)
@@ -57,7 +55,7 @@ class ServiceRegistry:
         self.dev: DevPulseManager = DevPulseManager(db)
         self.tech_realtime: TechRealtimeManager = TechRealtimeManager(db)
         self.temp_voice: TempVoiceManager = TempVoiceManager(db)
-        self.translator: TranslatorManager = TranslatorManager(db)
+        self.translator: TranslatorManager = TranslatorManager(db, cache=cache)
         self.sticky: StickyManager = StickyManager(db)
         self.antinuke: AntinukeManager = AntinukeManager(db)
         self.media: MediaManager = MediaManager(db)
@@ -68,7 +66,6 @@ class ServiceRegistry:
             "ticket": {},
             "antinuke": {},
             "meeting": {},
-            "premium": {},
         }
 
     def get_lock(self, domain: str, guild_id: int) -> asyncio.Lock:
@@ -92,7 +89,6 @@ class ServiceRegistry:
             ("BlacklistManager", self.blacklist.load_cache),
             ("SystemManager", self.system.load_cache),
             ("LogManager", self.log.load_cache),
-            ("PremiumManager", self.premium.load_cache),
             ("TicketManager", self.ticket.load_cache),
             ("TechNewsManager", self.tech.load_cache),
             ("DevPulseManager", self.dev.load_cache),

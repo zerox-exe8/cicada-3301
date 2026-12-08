@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 
 @dataclass
@@ -36,6 +36,38 @@ class Track:
         if h > 0:
             return f"{h:02d}:{m:02d}:{s:02d}"
         return f"{m:02d}:{s:02d}"
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize Track metadata cleanly for persistent queue snapshots."""
+        return {
+            "title": self.title,
+            "author": self.author,
+            "url": self.url,
+            "stream_url": self.stream_url,
+            "duration": int(self.duration or 0),
+            "thumbnail": self.thumbnail,
+            "requester": self.requester,
+            "requester_id": self.requester_id,
+            "is_autoplay": bool(self.is_autoplay),
+            "query": self.query,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Track:
+        """Reconstruct a Track from a persisted session snapshot."""
+        req_id = data.get("requester_id")
+        return cls(
+            title=str(data.get("title") or "Unknown Track"),
+            author=str(data.get("author") or "Unknown Artist"),
+            url=str(data.get("url") or ""),
+            stream_url=str(data.get("stream_url") or ""),
+            duration=int(data.get("duration") or 0),
+            thumbnail=data.get("thumbnail"),
+            requester=str(data.get("requester") or "DJ / AutoPlay"),
+            requester_id=int(req_id) if req_id is not None else None,
+            is_autoplay=bool(data.get("is_autoplay", False)),
+            query=data.get("query"),
+        )
 
 
 @dataclass

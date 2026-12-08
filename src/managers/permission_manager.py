@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any, Callable
 
-import discord
 from discord.ext import commands
 
 from src.core.config import Config

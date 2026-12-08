@@ -367,6 +367,7 @@ async def _dispatch_to_channel(
     view: discord.ui.View | None,
     content: str | None,
     allowed_mentions: discord.AllowedMentions | dict[str, Any] | None,
+    reference: discord.Message | discord.MessageReference | None = None,
 ) -> Any:
     """Dispatch Components V2 payload directly to a channel/DM with standard embed fallback."""
     if isinstance(obj, (discord.User, discord.Member)):
@@ -443,6 +444,9 @@ async def _dispatch_to_channel(
             "view": fallback_view,
             "allowed_mentions": safe_mentions,
         }
+        if reference is not None:
+            send_kwargs["reference"] = reference
+            send_kwargs["mention_author"] = False
         if file_list:
             if len(file_list) == 1:
                 send_kwargs["file"] = file_list[0]
@@ -468,6 +472,7 @@ async def send_container_response(
     file: discord.File | None = None,
     files: list[discord.File] | None = None,
     allowed_mentions: discord.AllowedMentions | dict[str, Any] | None = None,
+    reference: discord.Message | discord.MessageReference | None = None,
 ) -> Any:
     """Send or edit a message using Components V2 Container(s) with optional file attachments."""
     target = interaction_or_ctx
@@ -481,6 +486,11 @@ async def send_container_response(
 
     interaction = target if isinstance(target, discord.Interaction) else getattr(target, "interaction", None)
     if not interaction:
+        if reference is not None and getattr(reference, "id", None):
+            payload["message_reference"] = {
+                "message_id": str(reference.id),
+                "fail_if_not_exists": False,
+            }
         return await _dispatch_to_channel(
             target,
             container,
@@ -489,6 +499,7 @@ async def send_container_response(
             view=view,
             content=content,
             allowed_mentions=allowed_mentions,
+            reference=reference,
         )
 
     bot = getattr(interaction, "client", getattr(interaction, "bot", None))

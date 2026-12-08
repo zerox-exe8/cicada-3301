@@ -2,19 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import html
-import json
 import logging
 import random
 import re
-import urllib.parse
 from typing import Any, List, Optional, Set
 
-import aiohttp
-import yt_dlp
-
 from src.cogs.music._extractor import (
-    YOUTUBE_URL_REGEX,
-    NativeExtractor,
     clean_track_title,
 )
 from src.cogs.music._models import Track

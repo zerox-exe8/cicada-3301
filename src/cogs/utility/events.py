@@ -8,10 +8,9 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 import discord
-from discord import app_commands
 from discord.ext import commands
 
 from src.cogs.moderation._helpers import resolve_role

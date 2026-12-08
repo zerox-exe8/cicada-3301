@@ -4,12 +4,11 @@ import gc
 import logging
 from typing import TYPE_CHECKING, Optional
 
-import discord
 from discord.ext import commands
 
 from src.core.context import CustomContext
 from src.managers.permission_manager import is_developer
-from src.sentinel.models import IncidentSeverity, SubsystemType
+from src.sentinel.models import IncidentSeverity
 from src.utils.containers import KyroContainer, send_container_response
 
 if TYPE_CHECKING:

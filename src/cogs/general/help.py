@@ -96,7 +96,6 @@ class Help(commands.Cog):
             "Audit Logs",
             "Meeting",
             "Music",
-            "Premium",
         ]
         ordered_categories: dict[str, list[commands.Command]] = {}
         for cat in priority_order:
@@ -117,7 +116,6 @@ class Help(commands.Cog):
             "Ticket": e_reg.get("icon_ticket", e_reg.get("ticket_support", e_reg.get("ticket", ""))),
             "Welcomer": e_reg.get("icons_join", e_reg.get("icon_join", "")),
             "Moderation": e_reg.get("icon_moderation", e_reg.get("icon_mod", e_reg.get("icons_staff", ""))),
-            "Premium": e_reg.get("verified_premium", e_reg.get("icon_premium", "")),
             "Audit Logs": e_reg.get("icons_podcast", e_reg.get("icon_logging", "")),
             "Join to Create": e_reg.get("icons_connect", e_reg.get("icons_channel", e_reg.get("icons_podcast", ""))),
             "Giveaway": e_reg.get("giveaway", e_reg.get("discord_giveaway", e_reg.get("s_giveaway", ""))),
@@ -135,7 +133,6 @@ class Help(commands.Cog):
             "Ticket": "icon_ticket",
             "Welcomer": "icons_join",
             "Moderation": "icon_moderation",
-            "Premium": "verified_premium",
             "Audit Logs": "icons_podcast",
             "Join to Create": "icons_connect",
             "Giveaway": "giveaway",

@@ -6,14 +6,12 @@ and full playlist management (add, removetrack, view, list, delete).
 
 from __future__ import annotations
 
-import asyncio
 import logging
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Optional
 
 import discord
 
-from src.cogs.music._extractor import NativeExtractor, clean_track_title, is_playlist_url
-from src.cogs.music._player import GuildPlayer, shorten_artist
+from src.cogs.music._extractor import NativeExtractor, is_playlist_url
 from src.cogs.music._playlist_views import (
     PlaylistBrowseView,
     PlaylistHubView,

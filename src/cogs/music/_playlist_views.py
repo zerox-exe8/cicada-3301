@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Optional
 
 import discord
 
@@ -18,7 +18,6 @@ from src.cogs.music._models import Track
 from src.utils.containers import KyroContainer, edit_container_response, send_container_response
 
 if TYPE_CHECKING:
-    from src.cogs.music._player import GuildPlayer
     from src.cogs.music.music import Music
     from src.core.bot import KyroBot
 

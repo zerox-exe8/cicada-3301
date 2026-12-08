@@ -11,7 +11,6 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from src.core.context import CustomContext
-from src.managers.dev_pulse_manager import CATEGORY_BADGES, DevPulseStory
 from src.utils.containers import (
     KyroContainer,
     edit_container_response,

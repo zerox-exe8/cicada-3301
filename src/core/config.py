@@ -92,6 +92,14 @@ class Config:
     DASHBOARD_ORIGINS: list[str] = [
         o.strip() for o in os.getenv("DASHBOARD_ORIGINS", "").split(",") if o.strip()
     ]
+    # Optional Distributed Redis L2 Cache (Upstash REST API)
+    UPSTASH_REDIS_REST_URL: str = os.getenv("UPSTASH_REDIS_REST_URL", "").strip()
+    UPSTASH_REDIS_REST_TOKEN: str = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
+    # Optional Observability & Ops Webhook
+    SENTINEL_WEBHOOK_URL: str = os.getenv("SENTINEL_WEBHOOK_URL", "").strip()
+    METRICS_PUBLIC: bool = (
+        os.getenv("METRICS_PUBLIC", "false").strip().lower() in ("true", "1", "yes", "on")
+    )
 
     # Prefixes & Identity
     BOT_NAME: str = os.getenv("BOT_NAME", "Kyro")
@@ -103,6 +111,10 @@ class Config:
     SYNC_COMMANDS_ON_STARTUP: bool = (
         os.getenv("SYNC_COMMANDS_ON_STARTUP", "false").lower() in ("true", "1", "yes")
     )
+    SHARD_COUNT: int | None = _parse_int(os.getenv("SHARD_COUNT"), None)
+    ENABLE_PRESENCE_INTENT: bool = (
+        os.getenv("ENABLE_PRESENCE_INTENT", "true").strip().lower() in ("true", "1", "yes", "on")
+    )
 
     # PostgreSQL / Supabase Database Settings
     DATABASE_URL: str = os.getenv("DATABASE_URL", "").strip()
@@ -110,6 +122,7 @@ class Config:
     # Lavalink / Audio Settings
     LAVALINK_URI: str = os.getenv("LAVALINK_URI", "").strip()
     LAVALINK_PASSWORD: str = os.getenv("LAVALINK_PASSWORD", "").strip()
+    LAVALINK_INACTIVE_PLAYER_TIMEOUT: int = _parse_int(os.getenv("LAVALINK_INACTIVE_PLAYER_TIMEOUT"), 1800) or 1800
     # Optional comma separated fallback Lavalink URIs. When the primary node is
     # unreachable the bot fails over to these instead of losing music entirely.
     LAVALINK_FALLBACK_URIS: str = os.getenv("LAVALINK_FALLBACK_URIS", "").strip()

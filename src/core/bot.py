@@ -25,7 +25,6 @@ from src.managers.guild_manager import GuildManager
 from src.managers.log_manager import LogManager
 from src.managers.media_manager import MediaManager
 from src.managers.permission_manager import PermissionManager
-from src.managers.premium_manager import PremiumManager
 from src.managers.sticky_manager import StickyManager
 from src.managers.system_manager import SystemManager
 from src.managers.tech_manager import TechNewsManager
@@ -84,26 +83,30 @@ async def get_prefix(bot: KyroBot, message: discord.Message) -> list[str] | str:
     return commands.when_mentioned_or(guild_prefix)(bot, message)
 
 
-class KyroBot(commands.Bot):
-    """Production-grade custom Discord bot class for Kyro."""
+class KyroBot(commands.AutoShardedBot):
+    """Production-grade auto-sharded Discord bot class for Kyro."""
 
     def __init__(self) -> None:
         intents = discord.Intents.default()
         intents.message_content = True
         intents.members = True
-        intents.presences = True
+        intents.presences = Config.ENABLE_PRESENCE_INTENT
 
-        super().__init__(
-            command_prefix=get_prefix,
-            intents=intents,
-            help_command=None,
-            case_insensitive=True,
-            strip_after_prefix=True,
-            status=discord.Status.dnd,
-            activity=discord.CustomActivity(
+        bot_kwargs: dict = {
+            "command_prefix": get_prefix,
+            "intents": intents,
+            "help_command": None,
+            "case_insensitive": True,
+            "strip_after_prefix": True,
+            "status": discord.Status.dnd,
+            "activity": discord.CustomActivity(
                 name=f"Listening to {Config.DEFAULT_PREFIX}help",
             ),
-        )
+        }
+        if Config.SHARD_COUNT and Config.SHARD_COUNT > 0:
+            bot_kwargs["shard_count"] = Config.SHARD_COUNT
+
+        super().__init__(**bot_kwargs)
 
         # Sole Database Driver (Supabase PostgreSQL)
         self.db: PostgresDatabase = PostgresDatabase(Config.DATABASE_URL)
@@ -124,7 +127,6 @@ class KyroBot(commands.Bot):
         self.blacklist_mgr: BlacklistManager = self.services.blacklist
         self.sys_mgr: SystemManager = self.services.system
         self.log_mgr: LogManager = self.services.log
-        self.premium_mgr: PremiumManager = self.services.premium
         self.embed_mgr: EmbedManager = self.services.embed
         self.event_mgr: EventManager = self.services.event
         self.ticket_mgr: TicketManager = self.services.ticket
@@ -270,11 +272,24 @@ class KyroBot(commands.Bot):
         if hasattr(self, "sentinel") and self.sentinel:
             self.sentinel.stop()
 
+        music_cog = self.get_cog("Music")
+        if music_cog and hasattr(music_cog, "persist_all_sessions"):
+            try:
+                await music_cog.persist_all_sessions()
+            except Exception as persist_err:
+                logger.debug(f"Music session shutdown persist notice: {persist_err}")
+
         if self._rotate_presence.is_running():
             self._rotate_presence.cancel()
 
         if self.session:
             await self.session.close()
+
+        if hasattr(self, "cache") and self.cache:
+            await self.cache.close()
+
+        if hasattr(self, "translator_mgr") and self.translator_mgr:
+            await self.translator_mgr.close()
 
         if self.db:
             await self.db.close()

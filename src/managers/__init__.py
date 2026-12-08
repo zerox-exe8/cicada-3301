@@ -3,7 +3,6 @@ from src.managers.dev_pulse_manager import DevPulseManager
 from src.managers.guild_manager import GuildManager
 from src.managers.log_manager import LogManager
 from src.managers.permission_manager import PermissionManager
-from src.managers.premium_manager import PremiumManager
 from src.managers.sticky_manager import StickyManager
 from src.managers.system_manager import SystemManager
 from src.managers.tech_manager import TechNewsManager
@@ -17,7 +16,6 @@ __all__ = [
     "BlacklistManager",
     "SystemManager",
     "LogManager",
-    "PremiumManager",
     "TechNewsManager",
     "DevPulseManager",
     "TechRealtimeManager",

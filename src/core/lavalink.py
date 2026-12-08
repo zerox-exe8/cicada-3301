@@ -109,6 +109,32 @@ def is_session_expired_404(exc: BaseException) -> bool:
 # Built-in fallbacks removed for privacy & security: no unconfigured routing to third-party community nodes
 BUILTIN_LAVALINK_FALLBACKS: list[tuple[str, str]] = []
 
+# Per-node temporary cooldown after connection/REST failures so rapid failover jumps
+# straight to healthy fallback URIs instead of hammering a dead primary node.
+_node_cooldowns: dict[str, float] = {}
+_NODE_COOLDOWN_SECONDS: float = 90.0
+
+
+def mark_node_unhealthy(uri: str, cooldown_seconds: float = _NODE_COOLDOWN_SECONDS) -> None:
+    """Place a failing Lavalink URI into temporary cooldown so failover rotates away from it."""
+    if uri:
+        _node_cooldowns[uri.rstrip("/")] = time.monotonic() + cooldown_seconds
+
+
+def clear_node_cooldown(uri: str) -> None:
+    """Clear cooldown once a Lavalink URI connects cleanly."""
+    if uri:
+        _node_cooldowns.pop(uri.rstrip("/"), None)
+
+
+def is_node_in_cooldown(uri: str) -> bool:
+    """Return True if a Lavalink URI recently failed and is still cooling down."""
+    deadline = _node_cooldowns.get(uri.rstrip("/"), 0.0)
+    if deadline <= time.monotonic():
+        _node_cooldowns.pop(uri.rstrip("/"), None)
+        return False
+    return True
+
 
 def candidates() -> list[tuple[str, str]]:
     """Return the primary Lavalink URI first, then any configured fallbacks, then built-in resilient nodes."""
@@ -513,16 +539,16 @@ async def probe_candidate_node(
 async def connect_lavalink_node(
     bot: Optional["discord.Client"] = None,
     *,
-    inactive_player_timeout: int = 300,
+    inactive_player_timeout: Optional[int] = None,
     allow_discovery: bool = True,
 ) -> wavelink.Node:
     """
     Connect to the first reachable Lavalink node.
 
     Order:
-      1. the configured primary node
-      2. the configured fallback nodes (LAVALINK_FALLBACK_URIS)
-      3. a working node discovered from the community directory
+      1. configured nodes NOT currently in failure cooldown (primary then fallbacks)
+      2. cooling-down configured nodes (second pass only if every healthy candidate failed)
+      3. a working node discovered from the community directory (if enabled)
 
     Wavelink's ``Pool.connect`` swallows connection errors and only registers
     the node on success, so the real connection state is verified explicitly
@@ -531,6 +557,11 @@ async def connect_lavalink_node(
     """
     from src.core.config import Config
 
+    effective_timeout = int(
+        inactive_player_timeout
+        if inactive_player_timeout is not None
+        else getattr(Config, "LAVALINK_INACTIVE_PLAYER_TIMEOUT", 1800)
+    )
     failures: list[str] = []
     tried: set[str] = set()
 
@@ -544,6 +575,7 @@ async def connect_lavalink_node(
         # whole connect timeout before failing.
         ws_ok, ws_reason = await check_websocket(uri, password)
         if not ws_ok:
+            mark_node_unhealthy(uri)
             failures.append(f"{uri} -> {ws_reason}")
             logger.warning(f"Lavalink node {uri} unusable: {ws_reason}")
             return None
@@ -551,7 +583,7 @@ async def connect_lavalink_node(
         node = create_lavalink_node(
             uri,
             password,
-            inactive_player_timeout=inactive_player_timeout,
+            inactive_player_timeout=effective_timeout,
         )
         reason: Optional[str] = None
         try:
@@ -571,6 +603,7 @@ async def connect_lavalink_node(
 
             if node.status == wavelink.NodeStatus.CONNECTED:
                 if await probe_node(node):
+                    clear_node_cooldown(uri)
                     logger.info(f"Connected to Lavalink node {uri}")
                     return node
                 reason = "REST API unresponsive"
@@ -578,11 +611,12 @@ async def connect_lavalink_node(
                 reason = f"status={getattr(node.status, 'name', node.status)}"
 
         await close_node(node)
+        mark_node_unhealthy(uri)
         failures.append(f"{uri} -> {reason}")
         logger.warning(f"Lavalink node {uri} could not be used: {reason}")
         return None
 
-    # 1 + 2: configured nodes
+    # 1 + 2: configured nodes ordered by health cooldown first
     cands = candidates()
     if not cands and not (allow_discovery and Config.LAVALINK_AUTO_DISCOVER):
         logger.warning(
@@ -591,7 +625,10 @@ async def connect_lavalink_node(
         )
         return None
 
-    for uri, password in cands:
+    healthy_first = [pair for pair in cands if not is_node_in_cooldown(pair[0])]
+    cooling_pass = [pair for pair in cands if is_node_in_cooldown(pair[0])]
+
+    for uri, password in healthy_first + cooling_pass:
         node = await _try(uri, password)
         if node is not None:
             return node

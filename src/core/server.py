@@ -72,6 +72,8 @@ class HealthServer:
     def _setup_routes(self) -> None:
         self.app.router.add_get("/", self._handle_home)
         self.app.router.add_get("/health", self._handle_health)
+        self.app.router.add_get("/metrics", self._handle_metrics)
+        self.app.router.add_get("/api/metrics", self._handle_metrics)
         self.app.router.add_get("/api/stats", self._handle_api_stats)
         self.app.router.add_get("/api/guilds", self._handle_api_guilds)
         self.app.router.add_get("/api/guilds/{id}", self._handle_api_guild)
@@ -188,6 +190,68 @@ class HealthServer:
             status_code = 200 if (is_ready and db_ok) else 503
 
         return web.json_response(data, status=status_code, headers=self._cors_headers(request))
+
+    async def _handle_metrics(self, request: web.Request) -> web.Response:
+        """Prometheus exposition telemetry endpoint (auth-gated unless METRICS_PUBLIC=true)."""
+        if request.path == "/metrics" and not getattr(Config, "METRICS_PUBLIC", False):
+            if not self._check_dashboard_auth(request):
+                return web.Response(text="Unauthorized", status=401)
+
+        bot = self.bot
+        uptime = round(time.monotonic() - getattr(self, "_start_time", 0.0), 2)
+        guild_count = len(getattr(bot, "guilds", [])) if bot else 0
+        shard_count = int(getattr(bot, "shard_count", 1) or 1) if bot else 1
+        raw_lat = getattr(bot, "latency", 0.0) if bot else 0.0
+        ws_ping_ms = round(raw_lat * 1000.0, 2) if (raw_lat and not math.isnan(raw_lat)) else 0.0
+
+        active_players = 0
+        music_cog = bot.get_cog("Music") if bot else None
+        if music_cog and hasattr(music_cog, "controller"):
+            active_players = sum(
+                1 for p in music_cog.controller.players.values() if p and getattr(p, "is_connected", False)
+            )
+
+        sentinel_total = len(getattr(getattr(bot, "sentinel", None), "incidents", ())) if bot else 0
+        cache_keys = len(getattr(getattr(bot, "cache", None), "_store", ())) if bot else 0
+        pool = getattr(getattr(bot, "db", None), "pool", None)
+        db_pool_size = pool.get_size() if pool and hasattr(pool, "get_size") else 0
+        db_pool_idle = pool.get_idle_size() if pool and hasattr(pool, "get_idle_size") else 0
+
+        lines = [
+            "# HELP kyro_uptime_seconds Process uptime in seconds",
+            "# TYPE kyro_uptime_seconds gauge",
+            f"kyro_uptime_seconds {uptime}",
+            "# HELP kyro_guilds_total Total Discord guilds currently cached",
+            "# TYPE kyro_guilds_total gauge",
+            f"kyro_guilds_total {guild_count}",
+            "# HELP kyro_shards_total Total active gateway shards",
+            "# TYPE kyro_shards_total gauge",
+            f"kyro_shards_total {shard_count}",
+            "# HELP kyro_gateway_latency_ms Websocket heartbeat latency in ms",
+            "# TYPE kyro_gateway_latency_ms gauge",
+            f"kyro_gateway_latency_ms {ws_ping_ms}",
+            "# HELP kyro_music_players_active Connected guild music players",
+            "# TYPE kyro_music_players_active gauge",
+            f"kyro_music_players_active {active_players}",
+            "# HELP kyro_sentinel_incidents_buffered Recent Sentinel incidents buffered",
+            "# TYPE kyro_sentinel_incidents_buffered gauge",
+            f"kyro_sentinel_incidents_buffered {sentinel_total}",
+            "# HELP kyro_cache_keys_total L1 cache keys stored",
+            "# TYPE kyro_cache_keys_total gauge",
+            f"kyro_cache_keys_total {cache_keys}",
+            "# HELP kyro_db_pool_size Active asyncpg pool size",
+            "# TYPE kyro_db_pool_size gauge",
+            f"kyro_db_pool_size {db_pool_size}",
+            "# HELP kyro_db_pool_idle Idle connections in asyncpg pool",
+            "# TYPE kyro_db_pool_idle gauge",
+            f"kyro_db_pool_idle {db_pool_idle}",
+        ]
+        return web.Response(
+            text="\n".join(lines) + "\n",
+            content_type="text/plain",
+            charset="utf-8",
+            status=200,
+        )
 
     async def _handle_api_stats(self, request: web.Request) -> web.Response:
         """Real-time bot telemetry metrics JSON API."""

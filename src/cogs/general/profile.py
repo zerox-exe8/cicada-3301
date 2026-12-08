@@ -56,20 +56,8 @@ class Profile(commands.Cog):
         else:
             badge_str = "Member"
 
-        # Resolve Premium Plan
-        tier_str = "Free Tier"
-        try:
-            prem_row = await self.bot.db.fetch_one(
-                "SELECT tier, expires_at FROM user_premium WHERE user_id = $1;",
-                target_id,
-            )
-            if prem_row:
-                tier_val = (prem_row["tier"] or "Pro").capitalize()
-                tier_str = f"Prime {tier_val}"
-            elif is_owner_user:
-                tier_str = "Prime Lifetime"
-        except Exception as db_err:
-            logger.debug(f"User premium fetch notice: {db_err}")
+        # Resolve Membership Tier (no paid key wall)
+        tier_str = "Prime Lifetime" if is_owner_user else "Free Tier"
 
         # Resolve No-Prefix
         no_prefix_str = "Active" if has_no_prefix else "Disabled"

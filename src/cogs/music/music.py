@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from typing import TYPE_CHECKING, Any, Optional
@@ -71,13 +72,112 @@ class Music(commands.Cog):
             await asyncio.sleep(1)
         from src.core.lavalink import connect_lavalink_node
         try:
-            node = await connect_lavalink_node(self.bot, inactive_player_timeout=300)
+            node = await connect_lavalink_node(self.bot)
             if node:
                 logger.info(f"Connected to Lavalink Node at {node.uri} (status={node.status})")
+                create_tracked_task(self._restore_music_sessions(), name="music_restore_sessions")
             else:
                 logger.warning("Lavalink connection skipped: music streaming is inactive.")
         except Exception as e:
             logger.warning(f"Failed to connect to Lavalink node: {e}")
+
+    async def persist_all_sessions(self) -> None:
+        """Persist all active guild playback queues before graceful bot shutdown."""
+        if not self.controller or not getattr(self.controller, "players", None):
+            return
+        tasks_list = [
+            player.persist_session()
+            for player in list(self.controller.players.values())
+            if hasattr(player, "persist_session")
+        ]
+        if tasks_list:
+            await asyncio.gather(*tasks_list, return_exceptions=True)
+
+    async def _restore_music_sessions(self) -> None:
+        """Restore recently interrupted music queues after a bot restart when listeners are still present."""
+        while not self.bot.is_ready():
+            await asyncio.sleep(1)
+
+        db = getattr(self.bot, "db", None)
+        if not db or not getattr(db, "pool", None):
+            return
+
+        try:
+            rows = await db.fetch_all(
+                """
+                SELECT guild_id, voice_channel_id, home_channel_id,
+                       current_track_json, queue_json, position_ms,
+                       volume, loop_mode, is_paused
+                FROM guild_music_sessions
+                WHERE updated_at >= NOW() - INTERVAL '20 minutes';
+                """
+            )
+            await db.execute(
+                "DELETE FROM guild_music_sessions WHERE updated_at < NOW() - INTERVAL '20 minutes';"
+            )
+        except Exception as e:
+            logger.debug(f"Music session restore query notice: {e}")
+            return
+
+        if not rows:
+            return
+
+        from src.cogs.music._models import Track
+        restored = 0
+        for row in rows:
+            guild_id = int(row["guild_id"])
+            try:
+                guild = self.bot.get_guild(guild_id)
+                vc_id = row["voice_channel_id"]
+                if not guild or not vc_id:
+                    await db.execute("DELETE FROM guild_music_sessions WHERE guild_id = $1;", guild_id)
+                    continue
+
+                vc_ch = guild.get_channel(int(vc_id))
+                if not vc_ch:
+                    await db.execute("DELETE FROM guild_music_sessions WHERE guild_id = $1;", guild_id)
+                    continue
+
+                human_listeners = [m for m in getattr(vc_ch, "members", []) if not m.bot]
+                is_247 = guild_id in getattr(self.controller, "_247_cache", set())
+                if not human_listeners and not is_247:
+                    await db.execute("DELETE FROM guild_music_sessions WHERE guild_id = $1;", guild_id)
+                    continue
+
+                player = self.controller.get_or_create_player(guild)
+                if player.is_playing or player.current or player.queue:
+                    continue
+
+                home_id = row["home_channel_id"]
+                if home_id:
+                    player.home_channel = guild.get_channel(int(home_id))
+                player.volume = float(row["volume"] or 1.0)
+                player.loop_mode = str(row["loop_mode"] or "off")
+
+                raw_q = json.loads(row["queue_json"] or "[]")
+                restored_queue = [Track.from_dict(item) for item in raw_q if isinstance(item, dict)]
+                if restored_queue:
+                    await player.add_tracks(restored_queue)
+
+                raw_curr = row["current_track_json"]
+                if raw_curr:
+                    curr_data = json.loads(raw_curr)
+                    if isinstance(curr_data, dict):
+                        curr_track = Track.from_dict(curr_data)
+                        await player.connect_voice(vc_ch)
+                        pos_ms = max(0, int(row["position_ms"] or 0))
+                        await player.play_track(
+                            curr_track,
+                            notify_on_failure=False,
+                            start_ms=pos_ms,
+                            paused=bool(row["is_paused"]),
+                        )
+                        restored += 1
+            except Exception as row_err:
+                logger.debug(f"Guild {guild_id}: session restore skipped: {row_err}")
+
+        if restored:
+            logger.info(f"Music: Restored {restored} active playback session(s) after restart.")
 
     async def _load_247_cache(self) -> None:
         """Load persistent 24/7 guild state from database."""

@@ -100,8 +100,7 @@ class ErrorHandler(commands.Cog):
             container.add_section(
                 content=(
                     f"**{warn_icon}Invalid Command Usage**\n"
-                    f"> Missing required parameter: `{error.param.name}`\n"
-                    f"> Usage: {clean_usage}"
+                    f"> Missing required parameter: `{error.param.name}`\n> Usage: {clean_usage}"
                 )
             )
 
@@ -218,7 +217,7 @@ class ErrorHandler(commands.Cog):
             container.add_section(
                 content=(
                     f"**{lock_icon}Command Disabled**\n"
-                    f"> This command is temporarily disabled."
+                    "> This command is temporarily disabled."
                 )
             )
 
@@ -226,7 +225,7 @@ class ErrorHandler(commands.Cog):
             container.add_section(
                 content=(
                     f"**{warn_icon}Server Only**\n"
-                    f"> This command can only be used inside a Discord server."
+                    "> This command can only be used inside a Discord server."
                 )
             )
 
@@ -242,7 +241,7 @@ class ErrorHandler(commands.Cog):
             container.add_section(
                 content=(
                     f"**{lock_icon}Permission Denied**\n"
-                    f"> I do not have sufficient Discord permissions or role hierarchy to perform this action."
+                    "> I do not have sufficient Discord permissions or role hierarchy to perform this action."
                 )
             )
 
@@ -250,7 +249,7 @@ class ErrorHandler(commands.Cog):
             container.add_section(
                 content=(
                     f"**{warn_icon}Resource Not Found**\n"
-                    f"> The requested Discord resource (channel, message, user, or role) could not be found."
+                    "> The requested Discord resource (channel, message, user, or role) could not be found."
                 )
             )
 
@@ -305,15 +304,15 @@ class ErrorHandler(commands.Cog):
                 dot = e_reg.get("heart_dot", "•") if e_reg else "•"
                 container.add_section(
                     content=(
-                        f"**{tools_icon}Command Under Maintenance**\n"
-                        f"> Yeh command abhi active development ya maintenance phase me hai.\n"
-                        f"> Hamari team is par kaam kar rahi hai, kripya thodi der baad dobara koshish karein!"
+                        f"**{tools_icon}Command Temporarily Unavailable**\n"
+                        "> This command is currently undergoing maintenance or updates.\n"
+                        "> Please try again in a few moments."
                     )
                 )
                 container.add_separator(divider=True)
                 container.add_text(
                     f"> {dot} **Status:** `Work in Progress / Maintenance`\n"
-                    f"> {dot} **Notice:** New features & fixes are actively being deployed."
+                    f"> {dot} **Notice:** Improvements and fixes are actively being deployed."
                 )
 
         container.add_separator(divider=True)
@@ -456,15 +455,15 @@ class ErrorHandler(commands.Cog):
                 dot = e_reg.get("heart_dot", "•") if e_reg else "•"
                 container.add_section(
                     content=(
-                        f"**{tools_icon}Command Under Maintenance**\n"
-                        f"> Yeh command abhi active development ya maintenance phase me hai.\n"
-                        f"> Hamari team is par kaam kar rahi hai, kripya thodi der baad dobara koshish karein!"
+                        f"**{tools_icon}Command Temporarily Unavailable**\n"
+                        "> This command is currently undergoing maintenance or updates.\n"
+                        "> Please try again in a few moments."
                     )
                 )
                 container.add_separator(divider=True)
                 container.add_text(
                     f"> {dot} **Status:** `Work in Progress / Maintenance`\n"
-                    f"> {dot} **Notice:** New features & fixes are actively being deployed."
+                    f"> {dot} **Notice:** Improvements and fixes are actively being deployed."
                 )
 
         container.add_separator(divider=True)

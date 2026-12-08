@@ -6,12 +6,11 @@ smart mention notifications, nickname updates, and automatic status clearing.
 
 from __future__ import annotations
 
-import asyncio
 import datetime
 import logging
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Optional
 
 import discord
 from discord import app_commands

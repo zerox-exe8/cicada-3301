@@ -6,10 +6,14 @@ modlog bindings, and guild configuration with zero database queries.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from typing import Any, Dict, Optional, Set
+from urllib.parse import quote
+
+import aiohttp
 
 logger = logging.getLogger("Kyro.Core.L1Cache")
 
@@ -51,6 +55,8 @@ class MicrosecondCache:
         self.ghostping: Dict[int, bool] = {}
         self.disabled_commands: Dict[int, Set[str]] = {}
         self.developers: Set[int] = set()
+        self._sliding_events: Dict[str, deque[float]] = {}
+        self._l2_session: Optional[aiohttp.ClientSession] = None
 
     # --- Generic LRU Cache Methods ---
 
@@ -172,3 +178,106 @@ class MicrosecondCache:
     def set_developers(self, user_ids: Set[int]) -> None:
         """Update developer user ID set in memory."""
         self.developers = user_ids
+
+    def record_sliding_event(self, namespace: str, key: int | str, window_seconds: float = 10.0) -> int:
+        """Record an event in a sliding time window and return total count in the window."""
+        now = time.monotonic()
+        bucket_key = f"{namespace}:{key}"
+        bucket = self._sliding_events.get(bucket_key)
+        if bucket is None:
+            bucket = deque()
+            self._sliding_events[bucket_key] = bucket
+        cutoff = now - max(0.1, window_seconds)
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        bucket.append(now)
+        if len(self._sliding_events) > self._max_size:
+            stale_keys = [k for k, dq in self._sliding_events.items() if not dq or dq[-1] < cutoff][:250]
+            for sk in stale_keys:
+                self._sliding_events.pop(sk, None)
+        return len(bucket)
+
+    # --- Optional Distributed Redis L2 Adapter (Upstash REST over aiohttp) ---
+
+    @property
+    def is_distributed_enabled(self) -> bool:
+        from src.core.config import Config
+        return bool(Config.UPSTASH_REDIS_REST_URL and Config.UPSTASH_REDIS_REST_TOKEN)
+
+    async def _get_l2_session(self) -> aiohttp.ClientSession:
+        if self._l2_session is None or self._l2_session.closed:
+            self._l2_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3.0, connect=1.5))
+        return self._l2_session
+
+    async def l2_get(self, key: str, default: Any = None) -> Any:
+        """Read from L1 cache first, falling back to Upstash Redis REST L2 if configured."""
+        local = self.get(key, default=None)
+        if local is not None:
+            return local
+        if not self.is_distributed_enabled:
+            return default
+        from src.core.config import Config
+        try:
+            session = await self._get_l2_session()
+            url = f"{Config.UPSTASH_REDIS_REST_URL.rstrip('/')}/get/{quote(key, safe='')}"
+            headers = {"Authorization": f"Bearer {Config.UPSTASH_REDIS_REST_TOKEN}"}
+            async with session.get(url, headers=headers) as resp:
+                if resp.status != 200:
+                    return default
+                data = await resp.json()
+                raw = data.get("result")
+                if raw is None:
+                    return default
+                try:
+                    val = json.loads(raw)
+                except (TypeError, ValueError):
+                    val = raw
+                self.set(key, val, ttl_seconds=60.0)
+                return val
+        except Exception as e:
+            logger.debug(f"Redis L2 get fallback notice: {e}")
+            return default
+
+    async def l2_set(self, key: str, value: Any, ttl_seconds: Optional[int] = 300) -> bool:
+        """Write to L1 cache and replicate asynchronously to Upstash Redis L2 if configured."""
+        self.set(key, value, ttl_seconds=float(ttl_seconds) if ttl_seconds else None)
+        if not self.is_distributed_enabled:
+            return False
+        from src.core.config import Config
+        try:
+            session = await self._get_l2_session()
+            serialized = json.dumps(value) if not isinstance(value, str) else value
+            base = Config.UPSTASH_REDIS_REST_URL.rstrip("/")
+            headers = {"Authorization": f"Bearer {Config.UPSTASH_REDIS_REST_TOKEN}"}
+            cmd = ["SET", key, serialized]
+            if ttl_seconds and ttl_seconds > 0:
+                cmd.extend(["EX", str(int(ttl_seconds))])
+            async with session.post(base, json=cmd, headers=headers) as resp:
+                return resp.status == 200
+        except Exception as e:
+            logger.debug(f"Redis L2 set fallback notice: {e}")
+            return False
+
+    async def l2_incr(self, key: str, window_seconds: int = 60) -> int:
+        """Increment a distributed counter with TTL (falls back to sliding local counter)."""
+        if not self.is_distributed_enabled:
+            return self.record_sliding_event("l2_fallback", key, window_seconds=float(window_seconds))
+        from src.core.config import Config
+        try:
+            session = await self._get_l2_session()
+            base = Config.UPSTASH_REDIS_REST_URL.rstrip("/")
+            headers = {"Authorization": f"Bearer {Config.UPSTASH_REDIS_REST_TOKEN}"}
+            pipeline = [["INCR", key], ["EXPIRE", key, str(int(max(1, window_seconds))), "NX"]]
+            async with session.post(f"{base}/pipeline", json=pipeline, headers=headers) as resp:
+                if resp.status == 200:
+                    res = await resp.json()
+                    if isinstance(res, list) and res and "result" in res[0]:
+                        return int(res[0]["result"])
+        except Exception as e:
+            logger.debug(f"Redis L2 incr fallback notice: {e}")
+        return self.record_sliding_event("l2_fallback", key, window_seconds=float(window_seconds))
+
+    async def close(self) -> None:
+        """Close distributed cache HTTP session cleanly on shutdown."""
+        if self._l2_session and not self._l2_session.closed:
+            await self._l2_session.close()

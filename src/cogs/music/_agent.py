@@ -24,7 +24,6 @@ from src.utils.containers import KyroContainer
 from src.utils.tasks import create_tracked_task
 
 if TYPE_CHECKING:
-    from src.cogs.music._player import GuildPlayer
     from src.cogs.music.music import Music
     from src.core.bot import KyroBot
 
@@ -210,10 +209,7 @@ class MusicAgent:
 
                 await close_pool_nodes()
 
-                new_node = await connect_lavalink_node(
-                    self.bot,
-                    inactive_player_timeout=300,
-                )
+                new_node = await connect_lavalink_node(self.bot)
                 if not new_node:
                     result = (False, "No reachable Lavalink node available.")
                     self._last_heal_result = result

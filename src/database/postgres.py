@@ -95,7 +95,6 @@ class PostgresDatabase(BaseDatabase):
             CREATE TABLE IF NOT EXISTS guild_settings (
                 guild_id BIGINT PRIMARY KEY,
                 prefix VARCHAR(10) DEFAULT '?',
-                language VARCHAR(10) DEFAULT 'en',
                 log_channel_id BIGINT,
                 mod_role_id BIGINT,
                 disabled_commands TEXT DEFAULT '',
@@ -145,52 +144,6 @@ class PostgresDatabase(BaseDatabase):
                 member_channel_id BIGINT,
                 server_channel_id BIGINT,
                 voice_channel_id BIGINT
-            );
-            """,
-            # Premium License Keys table
-            """
-            CREATE TABLE IF NOT EXISTS premium_keys (
-                key VARCHAR(64) PRIMARY KEY,
-                duration_days INT NOT NULL,
-                target_type VARCHAR(20) DEFAULT 'guild',
-                created_by BIGINT NOT NULL,
-                is_used BOOLEAN DEFAULT FALSE,
-                redeemed_by BIGINT,
-                redeemed_target_id BIGINT,
-                redeemed_at TIMESTAMP,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-            """,
-            # Active Guild/Server Premium table
-            """
-            CREATE TABLE IF NOT EXISTS guild_premium (
-                guild_id BIGINT PRIMARY KEY,
-                tier VARCHAR(50) DEFAULT 'pro',
-                activated_by BIGINT,
-                key_used VARCHAR(64),
-                expires_at TIMESTAMP,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-            """,
-            # Active User/Personal Premium table
-            """
-            CREATE TABLE IF NOT EXISTS user_premium (
-                user_id BIGINT PRIMARY KEY,
-                tier VARCHAR(50) DEFAULT 'pro',
-                key_used VARCHAR(64),
-                expires_at TIMESTAMP,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-            """,
-            # Customer Lifetime Analytics & Repeat Buyers table
-            """
-            CREATE TABLE IF NOT EXISTS premium_customers (
-                target_id BIGINT PRIMARY KEY,
-                target_type VARCHAR(20) DEFAULT 'user',
-                total_redemptions INT DEFAULT 1,
-                total_days_purchased INT DEFAULT 0,
-                first_redeemed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                last_redeemed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
             """,
             # Custom Components V2 Embed / Container Templates table
@@ -568,10 +521,12 @@ class PostgresDatabase(BaseDatabase):
                 is_enabled BOOLEAN DEFAULT TRUE,
                 reaction_enabled BOOLEAN DEFAULT TRUE,
                 target_mode VARCHAR(16) DEFAULT 'ephemeral',
+                default_lang VARCHAR(16) DEFAULT 'en',
                 disabled_channels BIGINT[] DEFAULT '{}',
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
             """,
+            "ALTER TABLE guild_translator_settings ADD COLUMN IF NOT EXISTS default_lang VARCHAR(16) DEFAULT 'en';",
             # Antinuke Core Settings table
             """
             CREATE TABLE IF NOT EXISTS antinuke_settings (
@@ -742,6 +697,37 @@ class PostgresDatabase(BaseDatabase):
             );
             """,
             "CREATE INDEX IF NOT EXISTS idx_meeting_schedules_guild ON meeting_schedules(guild_id, enabled);",
+            # Persistent Music Playback Sessions (zero-loss restart recovery)
+            """
+            CREATE TABLE IF NOT EXISTS guild_music_sessions (
+                guild_id BIGINT PRIMARY KEY,
+                voice_channel_id BIGINT,
+                home_channel_id BIGINT,
+                current_track_json TEXT,
+                queue_json TEXT DEFAULT '[]',
+                position_ms BIGINT DEFAULT 0,
+                volume FLOAT DEFAULT 1.0,
+                loop_mode VARCHAR(20) DEFAULT 'off',
+                is_paused BOOLEAN DEFAULT FALSE,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """,
+            # Persistent Sentinel SRE Incident History
+            """
+            CREATE TABLE IF NOT EXISTS sentinel_incidents (
+                id VARCHAR(32) PRIMARY KEY,
+                subsystem VARCHAR(32) NOT NULL,
+                severity VARCHAR(32) NOT NULL,
+                title TEXT NOT NULL,
+                details TEXT NOT NULL,
+                action_taken TEXT DEFAULT '',
+                resolved BOOLEAN DEFAULT TRUE,
+                guild_id BIGINT,
+                ai_analysis TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_sentinel_incidents_created ON sentinel_incidents(created_at DESC);",
         ]
         if not self.pool or self.pool._closed:
             await self._heal_pool()

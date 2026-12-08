@@ -6,7 +6,6 @@ Uses sleek, compact Components V2 Container Cards with clean proportions.
 
 from __future__ import annotations
 
-import discord
 from discord.ext import commands
 
 from src.core.config import Config

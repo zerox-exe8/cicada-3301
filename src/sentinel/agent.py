@@ -71,7 +71,101 @@ class KyroSentinel:
         if not self.is_running:
             self.is_running = True
             self.watchdog_loop.start()
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(self._hydrate_history_from_db())
+            except RuntimeError:
+                pass
             logger.info("Kyro Autonomous Sentinel SRE Agent started successfully.")
+
+    async def _hydrate_history_from_db(self) -> None:
+        """Load the latest 50 Sentinel incidents from PostgreSQL so crash history survives restarts."""
+        try:
+            await self.bot.wait_until_ready()
+            db = getattr(self.bot, "db", None)
+            if not db or not getattr(db, "pool", None):
+                return
+            rows = await db.fetch_all(
+                """
+                SELECT id, subsystem, severity, title, details, action_taken, resolved, guild_id, ai_analysis, created_at
+                FROM sentinel_incidents
+                ORDER BY created_at DESC
+                LIMIT 50;
+                """
+            )
+            loaded: list[Incident] = []
+            seen_ids = {inc.id for inc in self.incidents}
+            for r in reversed(rows):
+                inc_id = str(r["id"])
+                if inc_id in seen_ids:
+                    continue
+                try:
+                    sub = SubsystemType(str(r["subsystem"]))
+                    sev = IncidentSeverity(str(r["severity"]))
+                except ValueError:
+                    continue
+                ts = r["created_at"]
+                if isinstance(ts, datetime) and ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+                elif not isinstance(ts, datetime):
+                    ts = datetime.now(timezone.utc)
+                loaded.append(
+                    Incident(
+                        id=inc_id,
+                        subsystem=sub,
+                        severity=sev,
+                        title=str(r["title"]),
+                        details=str(r["details"]),
+                        guild_id=int(r["guild_id"]) if r["guild_id"] is not None else None,
+                        action_taken=str(r["action_taken"] or ""),
+                        resolved=bool(r["resolved"]),
+                        timestamp=ts,
+                        ai_analysis=r["ai_analysis"],
+                    )
+                )
+            if loaded:
+                existing = list(self.incidents)
+                self.incidents.clear()
+                for item in (loaded + existing)[-50:]:
+                    self.incidents.append(item)
+                logger.info(f"Sentinel: Restored {len(loaded)} persisted incident(s) from database.")
+        except Exception as e:
+            logger.debug(f"Sentinel history hydrate notice: {e}")
+
+    async def _persist_incident_to_db(self, inc: Incident) -> None:
+        """Persist or update a Sentinel incident in PostgreSQL non-blockingly."""
+        db = getattr(self.bot, "db", None)
+        if not db or not getattr(db, "pool", None):
+            return
+        try:
+            await db.execute(
+                """
+                INSERT INTO sentinel_incidents
+                    (id, subsystem, severity, title, details, action_taken, resolved, guild_id, ai_analysis, created_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                ON CONFLICT (id) DO UPDATE SET
+                    action_taken = EXCLUDED.action_taken,
+                    resolved = EXCLUDED.resolved,
+                    ai_analysis = COALESCE(EXCLUDED.ai_analysis, sentinel_incidents.ai_analysis);
+                """,
+                inc.id,
+                inc.subsystem.value,
+                inc.severity.value,
+                inc.title[:200],
+                inc.details[:1000],
+                (inc.action_taken or "")[:500],
+                bool(inc.resolved),
+                inc.guild_id,
+                inc.ai_analysis[:1000] if inc.ai_analysis else None,
+                inc.timestamp.replace(tzinfo=None) if inc.timestamp.tzinfo else inc.timestamp,
+            )
+            # Prune incidents older than 30 days opportunistically
+            if len(self.incidents) % 10 == 0:
+                await db.execute(
+                    "DELETE FROM sentinel_incidents WHERE created_at < NOW() - INTERVAL '30 days';"
+                )
+        except Exception as e:
+            logger.debug(f"Sentinel incident persist notice: {e}")
 
     def stop(self) -> None:
         """Stop the background watchdog loop."""
@@ -124,13 +218,16 @@ class KyroSentinel:
         else:
             logger.info(log_msg)
 
-        # Trigger background Gemini RCA & proactive alerts for non-trivial incidents
-        if severity in (IncidentSeverity.WARNING, IncidentSeverity.CRITICAL) and self.bot.is_ready():
-            try:
-                loop = asyncio.get_running_loop()
+        # Persist incident & trigger Gemini RCA asynchronously when event loop/DB available
+        try:
+            loop = asyncio.get_running_loop()
+            db = getattr(self.bot, "db", None)
+            if db and getattr(db, "pool", None):
+                loop.create_task(self._persist_incident_to_db(inc))
+            if severity in (IncidentSeverity.WARNING, IncidentSeverity.CRITICAL) and self.bot.is_ready():
                 loop.create_task(self._process_incident_ai_and_alerts(inc))
-            except RuntimeError as r_err:
-                logger.debug(f"Event loop task spawn notice: {r_err}")
+        except RuntimeError as r_err:
+            logger.debug(f"Event loop task spawn notice: {r_err}")
 
         return inc
 
@@ -218,6 +315,8 @@ class KyroSentinel:
         """Background coroutine to generate RCA and dispatch developer notification if needed."""
         try:
             await self.analyze_incident_with_gemini(incident)
+            if incident.ai_analysis:
+                await self._persist_incident_to_db(incident)
         except Exception as e:
             logger.debug(f"Sentinel: Background AI RCA error: {e}")
 
@@ -285,6 +384,27 @@ class KyroSentinel:
                     await send_container_response(user, container)
             except Exception as e:
                 logger.debug(f"Sentinel: Could not dispatch alert DM to developer {dev_id}: {e}")
+
+        webhook_url = (getattr(Config, "SENTINEL_WEBHOOK_URL", "") or "").strip()
+        if webhook_url:
+            try:
+                session = await self._get_session()
+                webhook_payload = {
+                    "content": (
+                        f"🚨 **Sentinel Alert • `{incident.id}`** (`{incident.subsystem.value.upper()}` / `{incident.severity.value}`)\n"
+                        f"> **Issue:** `{incident.title}`\n"
+                        f"> **Details:** `{(incident.ai_analysis or incident.details)[:400]}`"
+                    )
+                }
+                async with session.post(
+                    webhook_url,
+                    json=webhook_payload,
+                    timeout=aiohttp.ClientTimeout(total=5.0),
+                ) as resp:
+                    if resp.status >= 400:
+                        logger.debug(f"Sentinel webhook alert returned HTTP {resp.status}")
+            except Exception as wh_err:
+                logger.debug(f"Sentinel webhook dispatch notice: {wh_err}")
 
     # ── Watchdog Core Loop ──
 
@@ -599,7 +719,10 @@ class KyroSentinel:
         # Fallback path (music cog not loaded yet): connect directly.
         try:
             await close_pool_nodes()
-            node = await connect_lavalink_node(self.bot, inactive_player_timeout=300)
+            node = await connect_lavalink_node(
+                self.bot,
+                inactive_player_timeout=Config.LAVALINK_INACTIVE_PLAYER_TIMEOUT,
+            )
             if not node:
                 raise LavalinkUnavailable("No reachable Lavalink node during sentinel reconnect.")
             self._circuit_breakers.pop("lavalink_node", None)

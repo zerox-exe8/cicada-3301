@@ -8,15 +8,12 @@ Enables self-healing live embed messages and zero-spam incident lifecycle tracki
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import html
-import json
 import logging
 import os
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Optional
 
 import aiohttp

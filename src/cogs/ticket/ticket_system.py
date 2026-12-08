@@ -7,7 +7,6 @@ roles, permission overrides, live claiming, and HTML transcript logging.
 from __future__ import annotations
 
 import asyncio
-import datetime
 import logging
 import re
 from typing import Any
@@ -20,7 +19,6 @@ from src.core.bot import KyroBot
 from src.core.context import CustomContext
 from src.utils.containers import (
     KyroContainer,
-    build_container_payload,
     edit_container_response,
     send_container_response,
 )

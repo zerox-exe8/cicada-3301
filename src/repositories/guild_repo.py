@@ -10,7 +10,9 @@ class GuildRepository(BaseRepository):
 
     async def get_all_settings(self) -> list[dict[str, Any]]:
         """Fetch all guild configurations for initial cache hydration."""
-        return await self.fetch_all("SELECT guild_id, prefix, disabled_commands FROM guild_settings;")
+        return await self.fetch_all(
+            "SELECT guild_id, prefix, disabled_commands FROM guild_settings;"
+        )
 
     async def get_settings(self, guild_id: int) -> Optional[dict[str, Any]]:
         """Fetch single guild configuration."""

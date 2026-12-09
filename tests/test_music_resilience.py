@@ -1,0 +1,229 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import discord
+import pytest
+
+from src.cogs.music._direct_voice import (
+    DirectVoiceAdapter,
+    extract_direct_track,
+    resolve_direct_stream_url,
+)
+from src.cogs.music._extractor import NativeExtractor, is_playlist_url, pick_best_playable
+from src.cogs.music._models import Track
+from src.cogs.music._player import GuildPlayer
+from src.cogs.music.music import Music
+from src.core import lavalink as ll
+
+
+def _fake_playable(title: str, author: str, uri: str, length_ms: int = 210_000, ident: str = "id1") -> SimpleNamespace:
+    return SimpleNamespace(title=title, author=author, uri=uri, length=length_ms, artwork=None, identifier=ident)
+
+
+def test_pick_best_playable_and_apple_deezer_playlist_detection() -> None:
+    cands = [
+        _fake_playable("Kesariya - Cover Version", "Random Singer", "https://ex/1"),
+        _fake_playable("Kesariya", "Pritam, Arijit Singh", "https://ex/2"),
+    ]
+    picked = pick_best_playable(cands, "kesariya brahmastra", is_music_catalog=True)
+    assert picked is cands[1]
+
+    # Completely unrelated track is still rejected
+    bad = [_fake_playable("Random Metal Song", "Unknown Band", "https://ex/3")]
+    assert pick_best_playable(bad, "kesariya brahmastra", is_music_catalog=True) is None
+
+    assert is_playlist_url("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M") is True
+    assert is_playlist_url("https://www.deezer.com/en/playlist/123456") is True
+    assert is_playlist_url("https://music.apple.com/us/playlist/todays-hits/pl.f4d106fed2bd41148aaacabb233eb5eb") is True
+
+
+@pytest.mark.asyncio
+async def test_lavalink_parallel_ranking_prefers_dave_multisource_and_skips_dead() -> None:
+    ll._node_cooldowns.clear()
+    fake_cands = [
+        ("http://dead-node.local:2334", "pw1"),
+        ("http://weak-node.local:4333", "pw2"),
+        ("http://dave-node.local:80", "pw3"),
+    ]
+
+    async def fake_score(uri: str, _pw: str, timeout: float = 4.5):
+        if "dead-node" in uri:
+            return False, 0, 9999.0, "websocket handshake timed out"
+        if "weak-node" in uri:
+            return True, 130, 800.0, "ready"
+        return True, 240, 220.0, "ready"
+
+    connected_uris: list[str] = []
+
+    async def fake_pool_connect(nodes, client=None):
+        n = nodes[0]
+        connected_uris.append(n.uri)
+        n._status = SimpleNamespace(name="CONNECTED")
+
+    fake_connected_node = MagicMock()
+    fake_connected_node.uri = "http://dave-node.local:80"
+    fake_connected_node.status = ll.wavelink.NodeStatus.CONNECTED
+
+    with (
+        patch.object(ll, "candidates", return_value=fake_cands),
+        patch.object(ll, "_score_node_capabilities", side_effect=fake_score),
+        patch.object(ll, "check_websocket", new=AsyncMock(return_value=(True, "ok"))),
+        patch.object(ll, "create_lavalink_node", return_value=fake_connected_node),
+        patch.object(ll.wavelink.Pool, "connect", new=AsyncMock(side_effect=fake_pool_connect)),
+        patch.object(ll, "probe_node", new=AsyncMock(return_value=True)),
+    ):
+        chosen = await ll.connect_lavalink_node(allow_discovery=False)
+
+    assert chosen is fake_connected_node
+    assert connected_uris == ["http://dave-node.local:80"]
+    assert ll.is_node_in_cooldown("http://dead-node.local:2334") is True
+
+    ll.report_node_failure(fake_connected_node, cooldown_seconds=30.0)
+    assert ll.is_node_in_cooldown("http://dave-node.local:80") is True
+    ll._node_cooldowns.clear()
+
+
+@pytest.mark.asyncio
+async def test_native_extractor_cascades_to_deezer_when_youtube_fails() -> None:
+    from src.cogs.music._query_utils import _SEARCH_CACHE
+    _SEARCH_CACHE.clear()
+
+    deezer_track = _fake_playable("Die With A Smile", "Lady Gaga, Bruno Mars", "https://www.deezer.com/track/99")
+
+    async def fake_search(query_str: str, *, source=None, node=None):
+        if source == "dzsearch":
+            return [deezer_track]
+        return []
+
+    with (
+        patch("wavelink.Playable.search", new=AsyncMock(side_effect=fake_search)),
+        patch.object(NativeExtractor, "_resolve_canonical_query", new=AsyncMock(return_value="Die With A Smile Lady Gaga")),
+    ):
+        trk = await NativeExtractor.extract("Die With A Smile Lady Gaga", requester="Tester")
+
+    assert trk is not None
+    assert trk.title == "Die With A Smile"
+    assert trk._playable is deezer_track
+
+
+@pytest.mark.asyncio
+async def test_dave_4017_and_track_exception_rotate_node() -> None:
+    bot = MagicMock()
+    bot.custom_emojis = None
+    bot._music_controller = None
+    bot.wait_until_ready = AsyncMock()
+    bot.add_view = MagicMock()
+    cog = Music(bot)
+    cog.agent.cog_unload()
+
+    player = GuildPlayer(bot, MagicMock(id=555))
+    player.current = Track(title="Song", author="Artist", url="https://ex/song")
+    player.resync_active_session = AsyncMock(return_value=True)
+    cog.controller.players[555] = player
+
+    mock_node = SimpleNamespace(uri="http://old-non-dave.local:2333")
+    payload = SimpleNamespace(
+        player=SimpleNamespace(guild=SimpleNamespace(id=555, me=SimpleNamespace(voice=SimpleNamespace(channel=SimpleNamespace(id=77, name="vc")))), node=mock_node),
+        code=4017,
+    )
+
+    with (
+        patch("src.core.lavalink.report_node_failure") as mock_report,
+        patch("src.cogs.music.music.create_tracked_task") as mock_task,
+    ):
+        await cog.on_wavelink_websocket_closed(payload)
+
+    mock_report.assert_called_once_with(mock_node)
+    mock_task.assert_called_once()
+    coro = mock_task.call_args.args[0]
+    await coro
+    player.resync_active_session.assert_awaited_once()
+    assert player.resync_active_session.call_args.kwargs["session_expired"] is True
+
+    # 3 rapid track exceptions trigger node rotation when another candidate exists
+    cog.agent.heal_node = AsyncMock(return_value=(True, "rotated"))
+    exc_payload = SimpleNamespace(
+        track=SimpleNamespace(title="Song"),
+        exception="403 Forbidden",
+        player=SimpleNamespace(guild=SimpleNamespace(id=555), node=mock_node),
+    )
+    with (
+        patch("src.core.lavalink.candidates", return_value=[("http://old-non-dave.local:2333", "p1"), ("http://backup.local:80", "p2")]),
+        patch("src.core.lavalink.is_node_in_cooldown", return_value=False),
+        patch("src.core.lavalink.report_node_failure") as mock_rot_report,
+        patch("src.cogs.music.music.create_tracked_task") as mock_rot_task,
+    ):
+        for _ in range(3):
+            await cog.on_wavelink_track_exception(exc_payload)
+
+    mock_rot_report.assert_called_with("http://old-non-dave.local:2333")
+    assert mock_rot_task.call_count == 1
+    await mock_rot_task.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_direct_dave_failsafe_adapter_playback_and_connect() -> None:
+    with (
+        patch("src.cogs.music._direct_voice._extract_ytdlp_info", new=AsyncMock(return_value={
+            "title": "Fallback Song",
+            "uploader": "Fallback Artist",
+            "webpage_url": "https://example.com/watch?v=1",
+            "url": "https://cdn.example.com/audio.opus",
+            "duration": 185,
+            "thumbnail": "https://cdn.example.com/thumb.jpg",
+        })),
+    ):
+        trk = await extract_direct_track("Fallback Song", requester="Tester")
+    assert trk is not None
+    assert trk.stream_url == "https://cdn.example.com/audio.opus"
+    assert await resolve_direct_stream_url(trk) == "https://cdn.example.com/audio.opus"
+
+    # Connect voice falls back to DirectVoiceAdapter when all Lavalink nodes return None
+    bot = MagicMock()
+    bot.get_cog.return_value = None
+    guild = MagicMock()
+    guild.id = 808
+    guild.voice_client = None
+    guild.me = SimpleNamespace(voice=None)
+
+    vc_mock = MagicMock(spec=discord.VoiceClient)
+    vc_mock.is_connected.return_value = True
+    vc_mock.is_playing.return_value = False
+    vc_mock.is_paused.return_value = False
+    vc_mock.channel = SimpleNamespace(id=909, name="General")
+
+    channel = MagicMock()
+    channel.id = 909
+    channel.name = "General"
+    channel.user_limit = 0
+    channel.permissions_for.return_value = SimpleNamespace(connect=True, move_members=True)
+    channel.connect = AsyncMock(return_value=vc_mock)
+
+    player = GuildPlayer(bot, guild)
+    with (
+        patch("wavelink.Pool.get_node", return_value=None),
+        patch("src.cogs.music._player.close_pool_nodes", new=AsyncMock()),
+        patch("src.cogs.music._player.connect_lavalink_node", new=AsyncMock(return_value=None)),
+    ):
+        await player.connect_voice(channel)
+
+    assert isinstance(player.voice_client, DirectVoiceAdapter)
+    guild.voice_client = vc_mock
+    assert player.is_connected is True
+
+    with (
+        patch("discord.FFmpegOpusAudio", return_value=MagicMock()),
+        patch.object(player, "send_now_playing_card", new=AsyncMock()),
+    ):
+        ok = await player.play_track(trk)
+
+    assert ok is True
+    vc_mock.play.assert_called_once()
+    vc_mock.is_playing.return_value = True
+    await player.voice_client.pause(True)
+    vc_mock.pause.assert_called_once()
+    await player.voice_client.skip()
+    await player.voice_client.disconnect()
+    vc_mock.disconnect.assert_awaited_once()

@@ -10,7 +10,7 @@ import html
 import logging
 import re
 import unicodedata
-from typing import Dict, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.cogs.music._models import Track
 
@@ -289,6 +289,38 @@ def score_candidate(
     return score
 
 
+def pick_best_playable(
+    candidates: List[Any],
+    query_str: str,
+    *,
+    is_music_catalog: bool = True,
+    max_candidates: int = 6,
+) -> Optional[Any]:
+    """Select the highest-scoring playable track, allowing soft curated-catalog matches while blocking unrelated/covers."""
+    if not candidates:
+        return None
+    best_cand = None
+    best_score = -999.0
+    for idx, cand in enumerate(candidates[:max_candidates]):
+        c_dur = int((getattr(cand, "length", 0) or 0) / 1000)
+        sc = score_candidate(
+            getattr(cand, "title", "") or "",
+            getattr(cand, "author", "") or "",
+            query_str,
+            duration=c_dur,
+            rank=idx,
+            is_music_catalog=is_music_catalog,
+        )
+        if sc > best_score:
+            best_score = sc
+            best_cand = cand
+
+    cutoff = -35.0 if is_music_catalog else 0.0
+    if best_cand is not None and best_score > cutoff:
+        return best_cand
+    return None
+
+
 
 # In-memory search cache with 10-minute TTL for instant repeat queries (capped at 1000 entries)
 _SEARCH_CACHE: Dict[str, Tuple[float, Track]] = {}
@@ -436,6 +468,12 @@ def is_playlist_url(raw_url: str) -> bool:
 
     # SoundCloud Sets
     if "soundcloud.com/" in u_low and "/sets/" in u_low:
+        return True
+
+    # Deezer & Apple Music Albums / Playlists
+    if "deezer.com/" in u_low and any(seg in u_low for seg in ("/playlist/", "/album/")):
+        return True
+    if "music.apple.com/" in u_low and any(seg in u_low for seg in ("/playlist/", "/album/")):
         return True
 
     return False

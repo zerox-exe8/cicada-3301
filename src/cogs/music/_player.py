@@ -19,13 +19,21 @@ import discord
 import wavelink
 
 from src.cogs.music._autoplay import NativeSmartAutoplay
+from src.cogs.music._direct_voice import (
+    DirectVoiceAdapter,
+    connect_direct_voice,
+    extract_direct_track,
+    resolve_direct_stream_url,
+)
 from src.cogs.music._models import Track
+from src.cogs.music._query_utils import pick_best_playable
 from src.cogs.music._views import MusicControlView
 from src.cogs.music._wavelink_player import KyroPlayer
 from src.core.lavalink import (
     LAVALINK_OP_TIMEOUT,
     LAVALINK_PLAY_TIMEOUT,
     LAVALINK_RESOLVE_TIMEOUT,
+    LAVALINK_VOICE_CONNECT_TIMEOUT,
     LavalinkUnavailable,
     close_pool_nodes,
     connect_lavalink_node,
@@ -33,6 +41,7 @@ from src.core.lavalink import (
     is_lavalink_404,
     is_session_expired_404,
     probe_node,
+    report_node_failure,
 )
 from src.utils.containers import KyroContainer, edit_container_response, send_container_response
 from src.utils.tasks import create_tracked_task
@@ -105,16 +114,23 @@ class GuildPlayer:
 
     # ── State Properties ──
 
+    def _active_vc(self) -> Any:
+        """Return DirectVoiceAdapter when active for guild.voice_client, else raw guild.voice_client."""
+        raw_vc = getattr(self.guild, "voice_client", None)
+        if isinstance(self.voice_client, DirectVoiceAdapter) and raw_vc is self.voice_client._vc:
+            return self.voice_client
+        return raw_vc
+
     @property
     def is_connected(self) -> bool:
         """Check if connected to a valid Discord voice channel."""
-        vc = self.guild.voice_client
-        return vc is not None and getattr(vc, "connected", False)
+        vc = self._active_vc()
+        return vc is not None and bool(getattr(vc, "connected", False))
 
     @property
     def is_playing(self) -> bool:
         """Check if actively playing audio."""
-        vc = self.guild.voice_client
+        vc = self._active_vc()
         if not vc or not getattr(vc, "connected", False):
             return False
         if self.is_paused or getattr(vc, "paused", False):
@@ -128,9 +144,9 @@ class GuildPlayer:
         """Check if playback is currently paused."""
         if getattr(self, "_is_paused", False):
             return True
-        vc = self.guild.voice_client
-        if vc and isinstance(vc, wavelink.Player):
-            return getattr(vc, "paused", False)
+        vc = self._active_vc()
+        if vc and isinstance(vc, (wavelink.Player, DirectVoiceAdapter)):
+            return bool(getattr(vc, "paused", False))
         return False
 
     # ── Thread-Safe Queue Operations ──
@@ -210,19 +226,19 @@ class GuildPlayer:
                     and me_voice.channel.id == channel.id
                 )
 
-                # Case 1: Already fully connected to target channel
-                if vc and isinstance(vc, wavelink.Player) and vc.connected:
-                    if vc.channel and vc.channel.id == channel.id:
-                        self.voice_client = vc
+                # Case 1: Already fully connected to target channel (Wavelink or Direct DAVE Adapter)
+                active_vc = self._active_vc()
+                if active_vc and isinstance(active_vc, (wavelink.Player, DirectVoiceAdapter)) and active_vc.connected:
+                    if active_vc.channel and active_vc.channel.id == channel.id:
+                        self.voice_client = active_vc
                         return
-                    if vc.channel and vc.channel.id != channel.id:
+                    if active_vc.channel and active_vc.channel.id != channel.id:
                         try:
-                            # Bounded: move_to talks to the Lavalink REST API.
                             await asyncio.wait_for(
-                                vc.move_to(channel),
+                                active_vc.move_to(channel),
                                 timeout=LAVALINK_OP_TIMEOUT,
                             )
-                            self.voice_client = vc
+                            self.voice_client = active_vc
                             return
                         except Exception as e:
                             logger.warning(
@@ -325,11 +341,29 @@ class GuildPlayer:
                         except Exception:
                             node = None
 
+                # If no external Lavalink/NodeLink node is reachable, switch seamlessly to
+                # built-in discord.py + davey DAVE failsafe so playback continues uninterrupted.
+                if node is None:
+                    logger.warning(
+                        f"Guild {self.guild.id}: All external Lavalink nodes unavailable; activating direct DAVE failsafe."
+                    )
+                    self.voice_client = await connect_direct_voice(
+                        channel,
+                        bot=self.bot,
+                        guild_player=self,
+                        timeout=LAVALINK_VOICE_CONNECT_TIMEOUT,
+                    )
+                    return
+
                 # Connect as hardened KyroPlayer with fast retry on temporary Discord gateway blip
                 last_error: Optional[BaseException] = None
                 for attempt in range(2):
                     try:
-                        self.voice_client = await channel.connect(cls=KyroPlayer, self_deaf=True, timeout=4.0)
+                        self.voice_client = await channel.connect(
+                            cls=KyroPlayer,
+                            self_deaf=True,
+                            timeout=LAVALINK_VOICE_CONNECT_TIMEOUT,
+                        )
                         if self.voice_client:
                             self.voice_client.autoplay = wavelink.AutoPlayMode.disabled
                         last_error = None
@@ -585,14 +619,20 @@ class GuildPlayer:
                     logger.debug(f"Edit message error notice: {edit_err}")
             return False
 
-        # 2. Direct playable if already attached, otherwise resolve via Lavalink with strict timeout
-        playable = getattr(track, "_playable", None)
-        if not playable:
-            try:
-                playable = await self._resolve_playable(track)
-            except Exception as e:
-                logger.error(f"Error resolving playable for '{track.title}': {e}")
-                playable = None
+        # 2. Direct DAVE Failsafe Mode vs Lavalink Playable Resolution
+        is_direct_mode = isinstance(self.voice_client, DirectVoiceAdapter)
+        if is_direct_mode:
+            if not track.stream_url:
+                await resolve_direct_stream_url(track)
+            playable = track if track.stream_url else None
+        else:
+            playable = getattr(track, "_playable", None)
+            if not playable:
+                try:
+                    playable = await self._resolve_playable(track)
+                except Exception as e:
+                    logger.error(f"Error resolving playable for '{track.title}': {e}")
+                    playable = None
 
         if not playable:
             logger.warning(f"Guild {self.guild.id}: Lavalink could not resolve playable for '{track.title}'. Skipping to next track.")
@@ -872,7 +912,7 @@ class GuildPlayer:
                     logger.debug(f"Video ID YouTube resolution error for '{url}': {e}")
 
         # ── Priority 3: High-Speed YouTube Music Search (~0.8s) ──
-        from src.cogs.music._extractor import OFFICIAL_MUSIC_LABELS, clean_track_title, score_candidate
+        from src.cogs.music._extractor import OFFICIAL_MUSIC_LABELS, clean_track_title
         clean_title = clean_track_title(track.title) if track.title else ""
         author_low = (track.author or "").strip().lower()
         is_generic_or_label = (
@@ -892,56 +932,37 @@ class GuildPlayer:
         full_query = f"{pure_title} {raw_author}".strip() or track.query or track.title or ""
 
         def _pick_best(cands: list[Any], q_str: str, *, is_catalog: bool) -> Optional[Any]:
-            best = None
-            best_sc = -999.0
-            for idx, cand in enumerate(cands[:5]):
-                c_dur = int((getattr(cand, "length", 0) or 0) / 1000)
-                sc = score_candidate(
-                    getattr(cand, "title", "") or "",
-                    getattr(cand, "author", "") or "",
-                    q_str,
-                    duration=c_dur,
-                    rank=idx,
-                    is_music_catalog=is_catalog,
-                )
-                if sc > best_sc:
-                    best_sc = sc
-                    best = cand
-            return best if best is not None and best_sc > -40.0 else (cands[0] if cands else None)
+            return pick_best_playable(cands, q_str, is_music_catalog=is_catalog)
 
-        if full_query:
-            try:
-                results = await asyncio.wait_for(
-                    wavelink.Playable.search(full_query, source=wavelink.TrackSource.YouTubeMusic),
-                    timeout=5.0,
-                )
-                if results:
-                    cands = results if isinstance(results, list) else results.tracks
-                    p = _pick_best(cands, full_query, is_catalog=True)
-                    if p:
-                        track._playable = p
-                        return p
-            except Exception as e:
-                logger.debug(f"YouTube Music search error for '{full_query}': {e}")
-
-        # ── Priority 4: Standard YouTube Fallback ──
         search_target = pure_title or clean_title or full_query
+        catalog_chain: list[tuple[str, Any, bool]] = []
+        if full_query:
+            catalog_chain.append((full_query, wavelink.TrackSource.YouTubeMusic, True))
         if search_target:
+            catalog_chain.extend([
+                (search_target, "dzsearch", True),
+                (search_target, wavelink.TrackSource.YouTube, True),
+                (search_target, wavelink.TrackSource.SoundCloud, False),
+                (search_target, "spsearch", True),
+                (search_target, "amsearch", True),
+            ])
+
+        for q_str, src, is_cat in catalog_chain:
             try:
                 results = await asyncio.wait_for(
-                    wavelink.Playable.search(search_target, source=wavelink.TrackSource.YouTube),
-                    timeout=5.0,
+                    wavelink.Playable.search(q_str, source=src),
+                    timeout=4.5,
                 )
                 if results:
                     cands = results if isinstance(results, list) else results.tracks
-                    p = _pick_best(cands, search_target, is_catalog=False)
+                    p = _pick_best(list(cands), q_str, is_catalog=is_cat)
                     if p:
                         track._playable = p
                         return p
             except Exception as e:
-                logger.debug(f"YouTube fallback search error for '{search_target}': {e}")
+                logger.debug(f"Resolve cascade notice ({src}) for '{q_str}': {e}")
 
-        # ── Priority 5: JioSaavn Unblocked Audio Engine (Akamai CDN Stream) ──
+        # ── Final Direct Stream Fallback: JioSaavn Akamai CDN Stream ──
         try:
             from src.cogs.music._extractor import NativeExtractor
             saavn_target = pure_title or clean_title or full_query or track.title
@@ -960,20 +981,6 @@ class GuildPlayer:
                     return p
         except Exception as e:
             logger.debug(f"JioSaavn playable fallback notice for '{track.title}': {e}")
-
-        # ── Priority 6: SoundCloud Fallback ──
-        if search_target:
-            try:
-                results = await asyncio.wait_for(
-                    wavelink.Playable.search(search_target, source=wavelink.TrackSource.SoundCloud),
-                    timeout=5.0,
-                )
-                if results:
-                    p = results[0] if isinstance(results, list) else results.tracks[0]
-                    track._playable = p
-                    return p
-            except Exception as e:
-                logger.debug(f"SoundCloud fallback notice for '{search_target}': {e}")
 
         logger.warning(f"All resolution strategies exhausted for '{track.title}'")
         return None
@@ -1226,7 +1233,6 @@ class GuildPlayer:
 
         if reason_str in ("loadfailed", "load_failed"):
             logger.warning(f"Guild {self.guild.id}: Lavalink reported track loadFailed.")
-            # Unblocked recovery: if current track failed from YouTube, retry once with direct stream
             curr = self.current
             if curr and not getattr(curr, "_load_failed_retried", False):
                 curr._load_failed_retried = True
@@ -1237,66 +1243,108 @@ class GuildPlayer:
                         query_target = curr.query
                     else:
                         query_target = f"{curr.title} {curr.author}".strip()
-                    if curr.url and any(yt in curr.url for yt in ("youtube.com/", "youtu.be/")) and ("unknown" in query_target.lower() or not query_target):
+                    if curr.url and any(yt in curr.url for yt in ("youtube.com/", "youtu.be/")) and (
+                        "unknown" in query_target.lower() or not query_target
+                    ):
                         try:
                             yt_t = await asyncio.wait_for(NativeExtractor._fetch_youtube_title(curr.url), timeout=3.0)
                             if yt_t:
                                 query_target = yt_t
                         except Exception as yt_err:
                             logger.debug(f"YouTube title lookup notice: {yt_err}")
-                    logger.info(f"Guild {self.guild.id}: Attempting unblocked stream recovery for '{curr.title}'...")
+
+                    logger.info(f"Guild {self.guild.id}: Running multi-source unblocked recovery for '{curr.title}'...")
+
+                    # Try unblocked non-YouTube catalogs directly first (no YouTube re-loop!)
+                    for src_label, src_prefix in (
+                        ("Deezer", "dzsearch"),
+                        ("SoundCloud", wavelink.TrackSource.SoundCloud),
+                        ("Spotify", "spsearch"),
+                    ):
+                        try:
+                            alt_res = await asyncio.wait_for(
+                                wavelink.Playable.search(query_target, source=src_prefix),
+                                timeout=4.5,
+                            )
+                            if alt_res:
+                                alt_cands = alt_res if isinstance(alt_res, list) else alt_res.tracks
+                                top_alt = pick_best_playable(list(alt_cands), query_target, is_music_catalog=(src_label != "SoundCloud"))
+                                if top_alt and self.voice_client and getattr(self.voice_client, "connected", False):
+                                    rec_trk = Track(
+                                        title=getattr(top_alt, "title", None) or curr.title,
+                                        author=getattr(top_alt, "author", None) or curr.author,
+                                        url=getattr(top_alt, "uri", None) or curr.url,
+                                        stream_url="",
+                                        duration=int((getattr(top_alt, "length", 0) or 0) / 1000),
+                                        thumbnail=getattr(top_alt, "artwork", None) or curr.thumbnail,
+                                        requester=curr.requester,
+                                        requester_id=curr.requester_id,
+                                        is_autoplay=curr.is_autoplay,
+                                        query=curr.query,
+                                    )
+                                    rec_trk._playable = top_alt
+                                    rec_trk._load_failed_retried = True
+                                    self.current = rec_trk
+                                    await self.send_now_playing_card(rec_trk, message_to_edit=self.controller_message)
+                                    await asyncio.wait_for(
+                                        self.voice_client.play(top_alt, volume=int(self.volume * 100), paused=False),
+                                        timeout=LAVALINK_PLAY_TIMEOUT,
+                                    )
+                                    logger.info(f"Guild {self.guild.id}: Recovered '{curr.title}' via {src_label}.")
+                                    return
+                        except Exception as alt_err:
+                            logger.debug(f"Guild {self.guild.id}: {src_label} recovery notice: {alt_err}")
+
+                    # Fallback to direct JioSaavn Akamai CDN stream (Playable.search(stream_url) only!)
                     fallback_trk = await asyncio.wait_for(
                         NativeExtractor._extract_jiosaavn(query_target, requester=curr.requester, is_autoplay=curr.is_autoplay),
-                        timeout=5.0,
+                        timeout=4.5,
                     )
-                    if fallback_trk and fallback_trk.stream_url:
-                        fallback_trk._load_failed_retried = True
-                        p = await self._resolve_playable(fallback_trk)
-                        if p and self.voice_client and getattr(self.voice_client, "connected", False):
+                    if fallback_trk and fallback_trk.stream_url and self.voice_client and getattr(self.voice_client, "connected", False):
+                        try:
+                            saavn_res = await asyncio.wait_for(wavelink.Playable.search(fallback_trk.stream_url), timeout=4.5)
+                            p = (saavn_res[0] if isinstance(saavn_res, list) else saavn_res.tracks[0]) if saavn_res else None
+                        except Exception:
+                            p = None
+                        if p:
                             fallback_trk._playable = p
+                            fallback_trk._load_failed_retried = True
+                            fallback_trk.requester_id = curr.requester_id
                             self.current = fallback_trk
-                            # Update active Now Playing controller card with recovered track details
                             await self.send_now_playing_card(fallback_trk, message_to_edit=self.controller_message)
-                            vol_int = int(self.volume * 100)
                             await asyncio.wait_for(
-                                self.voice_client.play(p, volume=vol_int, paused=False),
+                                self.voice_client.play(p, volume=int(self.volume * 100), paused=False),
                                 timeout=LAVALINK_PLAY_TIMEOUT,
                             )
-                            logger.info(f"Guild {self.guild.id}: Successfully recovered '{curr.title}' via unblocked audio stream.")
+                            logger.info(f"Guild {self.guild.id}: Recovered '{curr.title}' via JioSaavn stream.")
                             return
 
-                    # Secondary recovery via SoundCloud if JioSaavn was unavailable
-                    try:
-                        sc_res = await asyncio.wait_for(
-                            wavelink.Playable.search(query_target, source=wavelink.TrackSource.SoundCloud),
-                            timeout=4.0,
-                        )
-                        if sc_res:
-                            top_sc = sc_res[0] if isinstance(sc_res, list) else sc_res.tracks[0]
-                            sc_trk = Track(
-                                title=top_sc.title or curr.title,
-                                author=top_sc.author or curr.author,
-                                url=top_sc.uri or curr.url,
-                                stream_url="",
-                                duration=int((top_sc.length or 0) / 1000),
-                                thumbnail=top_sc.artwork or curr.thumbnail,
-                                requester=curr.requester,
-                                is_autoplay=curr.is_autoplay,
-                                query=curr.query,
+                    # Final failsafe: cool down faulty node and try native direct stream extraction if on VC
+                    if self.voice_client and getattr(self.voice_client, "node", None):
+                        report_node_failure(self.voice_client.node, cooldown_seconds=45.0)
+                    direct_trk = await extract_direct_track(query_target, requester=curr.requester)
+                    if direct_trk and direct_trk.stream_url and self.guild.me and self.guild.me.voice and self.guild.me.voice.channel:
+                        target_ch = self.guild.me.voice.channel
+                        if isinstance(self.voice_client, wavelink.Player):
+                            self._disconnect_expected_until = time.monotonic() + 4.0
+                            try:
+                                await asyncio.wait_for(self.voice_client.disconnect(force=True), timeout=1.5)
+                            except Exception as disc_err:
+                                logger.debug(f"Disconnect before direct DAVE switch notice: {disc_err}")
+                            self.voice_client = await connect_direct_voice(
+                                target_ch,
+                                bot=self.bot,
+                                guild_player=self,
+                                timeout=LAVALINK_VOICE_CONNECT_TIMEOUT,
                             )
-                            sc_trk._playable = top_sc
-                            sc_trk._load_failed_retried = True
-                            self.current = sc_trk
-                            await self.send_now_playing_card(sc_trk, message_to_edit=self.controller_message)
-                            vol_int = int(self.volume * 100)
-                            await asyncio.wait_for(
-                                self.voice_client.play(top_sc, volume=vol_int, paused=False),
-                                timeout=LAVALINK_PLAY_TIMEOUT,
-                            )
-                            logger.info(f"Guild {self.guild.id}: Successfully recovered '{curr.title}' via SoundCloud.")
+                        if isinstance(self.voice_client, DirectVoiceAdapter):
+                            direct_trk._load_failed_retried = True
+                            direct_trk.requester_id = curr.requester_id
+                            self.current = direct_trk
+                            await self.send_now_playing_card(direct_trk, message_to_edit=self.controller_message)
+                            await self.voice_client.play(direct_trk, volume=int(self.volume * 100), paused=False)
+                            logger.info(f"Guild {self.guild.id}: Recovered '{curr.title}' via native DAVE direct failsafe.")
                             return
-                    except Exception as sc_err:
-                        logger.debug(f"Guild {self.guild.id}: SoundCloud recovery notice: {sc_err}")
                 except Exception as rec_err:
                     logger.debug(f"Guild {self.guild.id}: Stream recovery notice: {rec_err}")
                 finally:

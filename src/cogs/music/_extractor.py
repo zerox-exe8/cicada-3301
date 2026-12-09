@@ -51,6 +51,7 @@ from src.cogs.music._query_utils import (
     is_playlist_url,
     normalize_unicode_text,
     parse_and_clean_query,
+    pick_best_playable,
     score_candidate,
 )
 
@@ -83,6 +84,7 @@ __all__ = [
     "is_playlist_url",
     "normalize_unicode_text",
     "parse_and_clean_query",
+    "pick_best_playable",
     "score_candidate",
 ]
 
@@ -119,22 +121,76 @@ class NativeExtractor:
     """Multi-Tier Cloud Unblocked Music Search Engine & Stream Extractor."""
 
     @classmethod
+    async def _search_lavalink_source(
+        cls,
+        query_str: str,
+        source: Any,
+        *,
+        requester: str,
+        is_autoplay: bool,
+        raw_q: str,
+        url_override: Optional[str] = None,
+        thumb_override: Optional[str] = None,
+        fallback_artist: str = "Artist",
+        is_music_catalog: bool = True,
+        timeout: float = 4.5,
+    ) -> Optional[Track]:
+        """Search a single Lavalink/NodeLink source cleanly and construct a Track via shared scoring."""
+        import wavelink
+
+        if not query_str:
+            return None
+        try:
+            results = await asyncio.wait_for(
+                wavelink.Playable.search(query_str, source=source),
+                timeout=timeout,
+            )
+        except Exception as e:
+            logger.debug(f"Lavalink search notice ({source}) for '{query_str}': {e}")
+            return None
+
+        if not results:
+            return None
+        candidates = results if isinstance(results, list) else getattr(results, "tracks", [results])
+        top = pick_best_playable(list(candidates), query_str, is_music_catalog=is_music_catalog)
+        if not top:
+            return None
+
+        ident = getattr(top, "identifier", None)
+        thumb = (
+            getattr(top, "artwork", None)
+            or thumb_override
+            or (f"https://i.ytimg.com/vi/{ident}/hqdefault.jpg" if ident and "youtu" in str(getattr(top, "uri", "") or "") else None)
+        )
+        trk = Track(
+            title=getattr(top, "title", None) or query_str,
+            author=getattr(top, "author", None) or fallback_artist,
+            url=url_override or getattr(top, "uri", None) or raw_q,
+            stream_url="",
+            duration=int((getattr(top, "length", 0) or 0) / 1000),
+            thumbnail=thumb,
+            requester=requester,
+            is_autoplay=is_autoplay,
+            query=raw_q,
+        )
+        trk._playable = top
+        return trk
+
+    @classmethod
     async def extract(
         cls,
         query: str,
         requester: str = "DJ / AutoPlay",
         is_autoplay: bool = False,
     ) -> Optional[Track]:
-        """Extract a playable Track from query or URL using Lavalink YouTube/YouTubeMusic resolution."""
+        """Extract a playable Track via multi-platform cascade (YouTubeMusic -> Deezer -> YouTube -> SoundCloud -> Spotify/Apple -> JioSaavn)."""
         raw_q = query.strip()
         if not raw_q:
             return None
 
-        # Strip Discord URL angle brackets if present
         if raw_q.startswith("<") and raw_q.endswith(">"):
             raw_q = raw_q[1:-1].strip()
 
-        # check in-memory search cache for instant playback
         cache_key = raw_q.lower()
         now = time.time()
         if cache_key in _SEARCH_CACHE:
@@ -156,7 +212,6 @@ class NativeExtractor:
 
         import wavelink
 
-        # direct YouTube URL Handling (Extract title via oEmbed & route to unblocked audio engine)
         search_target = raw_q
         yt_match = YOUTUBE_URL_REGEX.search(raw_q)
         orig_yt_url = None
@@ -165,55 +220,33 @@ class NativeExtractor:
             video_id = yt_match.group(1)
             orig_yt_url = f"https://www.youtube.com/watch?v={video_id}"
             orig_yt_thumb = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
-            # 1. Direct URL search on Lavalink
-            try:
-                results = await asyncio.wait_for(wavelink.Playable.search(orig_yt_url), timeout=5.0)
-                if results:
-                    top = results[0] if isinstance(results, list) else results.tracks[0]
-                    thumb = top.artwork or orig_yt_thumb
-                    trk = Track(
-                        title=top.title or "Unknown Track",
-                        author=top.author or "Unknown Artist",
-                        url=orig_yt_url,
-                        stream_url="",
-                        duration=int((top.length or 0) / 1000),
-                        thumbnail=thumb,
-                        requester=requester,
-                        is_autoplay=is_autoplay,
-                        query=raw_q,
-                    )
-                    trk._playable = top
-                    _set_search_cache(cache_key, (now, trk))
-                    return trk
-            except Exception as e:
-                logger.debug(f"Direct YouTube URL resolution notice: {e}")
-
-            # 2. Search exact video ID on YouTube via Lavalink
-            try:
-                results = await asyncio.wait_for(wavelink.Playable.search(f"ytsearch:{video_id}"), timeout=5.0)
-                if results:
-                    candidates = results if isinstance(results, list) else results.tracks
-                    for cand in candidates:
-                        if getattr(cand, "identifier", None) == video_id or video_id in (cand.uri or ""):
-                            thumb = cand.artwork or orig_yt_thumb
+            for direct_q in (orig_yt_url, f"ytsearch:{video_id}"):
+                try:
+                    results = await asyncio.wait_for(wavelink.Playable.search(direct_q), timeout=4.5)
+                    if results:
+                        candidates = results if isinstance(results, list) else results.tracks
+                        top = candidates[0] if direct_q == orig_yt_url else next(
+                            (c for c in candidates if getattr(c, "identifier", None) == video_id or video_id in (c.uri or "")),
+                            None,
+                        )
+                        if top:
                             trk = Track(
-                                title=cand.title or "Unknown Track",
-                                author=cand.author or "Unknown Artist",
+                                title=top.title or "Unknown Track",
+                                author=top.author or "Unknown Artist",
                                 url=orig_yt_url,
                                 stream_url="",
-                                duration=int((cand.length or 0) / 1000),
-                                thumbnail=thumb,
+                                duration=int((top.length or 0) / 1000),
+                                thumbnail=top.artwork or orig_yt_thumb,
                                 requester=requester,
                                 is_autoplay=is_autoplay,
                                 query=raw_q,
                             )
-                            trk._playable = cand
+                            trk._playable = top
                             _set_search_cache(cache_key, (now, trk))
                             return trk
-            except Exception as e:
-                logger.debug(f"Video ID YouTube search notice: {e}")
+                except Exception as e:
+                    logger.debug(f"Direct YouTube URL resolution notice ({direct_q}): {e}")
 
-            # 3. Extract title via oEmbed and search YouTube Music / YouTube on Lavalink
             try:
                 yt_title = await asyncio.wait_for(cls._fetch_youtube_title(orig_yt_url), timeout=4.0)
                 if yt_title:
@@ -221,184 +254,85 @@ class NativeExtractor:
             except Exception as e:
                 logger.debug(f"YouTube title fetch notice: {e}")
 
-            cleaned_yt_title = parse_and_clean_query(search_target)
-            for ytsrc in (wavelink.TrackSource.YouTubeMusic, wavelink.TrackSource.YouTube):
-                try:
-                    results = await asyncio.wait_for(
-                        wavelink.Playable.search(cleaned_yt_title, source=ytsrc),
-                        timeout=5.0,
-                    )
-                    if results:
-                        candidates = results if isinstance(results, list) else results.tracks
-                        top = candidates[0]
-                        thumb = top.artwork or orig_yt_thumb
-                        trk = Track(
-                            title=top.title or cleaned_yt_title,
-                            author=top.author or "Artist",
-                            url=orig_yt_url,
-                            stream_url="",
-                            duration=int((top.length or 0) / 1000),
-                            thumbnail=thumb,
-                            requester=requester,
-                            is_autoplay=is_autoplay,
-                            query=raw_q,
-                        )
-                        trk._playable = top
-                        _set_search_cache(cache_key, (now, trk))
-                        return trk
-                except Exception as e:
-                    logger.debug(f"YouTube title Lavalink search notice: {e}")
+        # Spotify / Apple Music / Deezer URL Handling (LavaSrc direct first, then title bridge)
+        is_spotify = any(sp in raw_q.lower() for sp in ("spotify.com/", "spotify.link/", "spotify:track:", "spotify.app.link/", "spoti.fi/"))
+        is_apple_or_deezer = any(dom in raw_q.lower() for dom in ("music.apple.com/", "deezer.com/"))
+        orig_platform_url = None
 
-        # Spotify URL Handling (Extract '{Title} {Artist}' metadata to bridge to YouTube)
-        is_spotify = any(sp in raw_q for sp in ("spotify.com/", "spotify.link/", "spotify:track:", "spotify.app.link/", "spoti.fi/"))
-        orig_spotify_url = None
-
-        if is_spotify:
-            sp_url = raw_q
-            if sp_url.startswith("spotify:track:"):
-                sp_url = f"https://open.spotify.com/track/{sp_url.split(':')[-1]}"
-            orig_spotify_url = sp_url
+        if is_spotify or is_apple_or_deezer:
+            url_to_try = raw_q
+            if url_to_try.startswith("spotify:track:"):
+                url_to_try = f"https://open.spotify.com/track/{url_to_try.split(':')[-1]}"
+            orig_platform_url = url_to_try
             try:
-                spotify_title = await asyncio.wait_for(cls._fetch_spotify_title(sp_url), timeout=6.0)
-                if spotify_title:
-                    search_target = spotify_title
+                direct_res = await asyncio.wait_for(wavelink.Playable.search(url_to_try), timeout=4.5)
+                if direct_res and not isinstance(direct_res, wavelink.Playlist):
+                    top = direct_res[0] if isinstance(direct_res, list) else direct_res.tracks[0]
+                    trk = Track(
+                        title=top.title or "Unknown Track",
+                        author=top.author or "Artist",
+                        url=orig_platform_url,
+                        stream_url="",
+                        duration=int((top.length or 0) / 1000),
+                        thumbnail=top.artwork,
+                        requester=requester,
+                        is_autoplay=is_autoplay,
+                        query=raw_q,
+                    )
+                    trk._playable = top
+                    _set_search_cache(cache_key, (now, trk))
+                    return trk
             except Exception as e:
-                logger.debug(f"Spotify metadata fetch notice: {e}")
+                logger.debug(f"Direct platform LavaSrc search notice: {e}")
 
-        # Smart canonical query discovery: for bare search terms without known artists or URLs,
-        # resolve the official track & primary artist from YouTube public index in ~0.2s.
-        is_direct_url = bool(orig_yt_url or is_spotify or raw_q.startswith(("http://", "https://")))
+            if is_spotify:
+                try:
+                    spotify_title = await asyncio.wait_for(cls._fetch_spotify_title(url_to_try), timeout=5.0)
+                    if spotify_title:
+                        search_target = spotify_title
+                except Exception as e:
+                    logger.debug(f"Spotify metadata fetch notice: {e}")
+
+        is_direct_url = bool(orig_yt_url or is_spotify or is_apple_or_deezer or raw_q.startswith(("http://", "https://")))
         if not is_direct_url:
             canonical_q = await cls._resolve_canonical_query(raw_q)
             if canonical_q and canonical_q.lower() != raw_q.lower():
                 search_target = canonical_q
 
         cleaned_query = parse_and_clean_query(search_target)
+        url_override = orig_platform_url or orig_yt_url
 
-        # ── Priority 1: High-Speed YouTube Music search via Lavalink ──
-        try:
-            results = await asyncio.wait_for(
-                wavelink.Playable.search(cleaned_query, source=wavelink.TrackSource.YouTubeMusic),
-                timeout=5.0,
-            )
-            if results:
-                candidates = results if isinstance(results, list) else results.tracks
-                best_cand = None
-                best_score = -999.0
-                for idx, cand in enumerate(candidates[:5]):
-                    c_dur = int((cand.length or 0) / 1000)
-                    sc = score_candidate(
-                        cand.title or "",
-                        cand.author or "",
-                        cleaned_query,
-                        duration=c_dur,
-                        rank=idx,
-                        is_music_catalog=True,
-                    )
-                    if sc > best_score:
-                        best_score = sc
-                        best_cand = cand
-                if best_cand and best_score > 0:
-                    top = best_cand
-                    thumb = top.artwork or (f"https://i.ytimg.com/vi/{top.identifier}/hqdefault.jpg" if getattr(top, "identifier", None) else None) or orig_yt_thumb
-                    trk = Track(
-                        title=top.title or cleaned_query,
-                        author=top.author or "Artist",
-                        url=orig_spotify_url or orig_yt_url or top.uri or raw_q,
-                        stream_url="",
-                        duration=int((top.length or 0) / 1000),
-                        thumbnail=thumb,
-                        requester=requester,
-                        is_autoplay=is_autoplay,
-                        query=raw_q,
-                    )
-                    trk._playable = top
-                    _set_search_cache(cache_key, (now, trk))
-                    return trk
-        except Exception as e:
-            logger.debug(f"YouTube Music search notice: {e}")
-
-        # ── Priority 2: Standard YouTube search via Lavalink ──
-        try:
-            results = await asyncio.wait_for(
-                wavelink.Playable.search(cleaned_query, source=wavelink.TrackSource.YouTube),
-                timeout=5.0,
-            )
-            if results:
-                candidates = results if isinstance(results, list) else results.tracks
-                best_cand = None
-                best_score = -999.0
-                for idx, cand in enumerate(candidates[:5]):
-                    c_dur = int((cand.length or 0) / 1000)
-                    sc = score_candidate(
-                        cand.title or "",
-                        cand.author or "",
-                        cleaned_query,
-                        duration=c_dur,
-                        rank=idx,
-                        is_music_catalog=True,
-                    )
-                    if sc > best_score:
-                        best_score = sc
-                        best_cand = cand
-                if best_cand and best_score > 0:
-                    top = best_cand
-                    thumb = top.artwork or (f"https://i.ytimg.com/vi/{top.identifier}/hqdefault.jpg" if getattr(top, "identifier", None) else None) or orig_yt_thumb
-                    trk = Track(
-                        title=top.title or cleaned_query,
-                        author=top.author or "Artist",
-                        url=orig_spotify_url or orig_yt_url or top.uri or raw_q,
-                        stream_url="",
-                        duration=int((top.length or 0) / 1000),
-                        thumbnail=thumb,
-                        requester=requester,
-                        is_autoplay=is_autoplay,
-                        query=raw_q,
-                    )
-                    trk._playable = top
-                    _set_search_cache(cache_key, (now, trk))
-                    return trk
-        except Exception as e:
-            logger.debug(f"YouTube fallback search notice: {e}")
-
-        # ── Priority 3: Raw query fallback if cleaned was different ──
+        # Multi-Source Cascade (all major global & regional catalogs before falling back):
+        # 1. YouTube Music -> 2. Deezer (120M+ studio, 0 YouTube 403) -> 3. YouTube -> 4. SoundCloud -> 5. Spotify/Apple -> 6. Raw query
+        source_cascade: list[tuple[str, Any, bool, str]] = [
+            (cleaned_query, wavelink.TrackSource.YouTubeMusic, True, "Artist"),
+            (cleaned_query, "dzsearch", True, "Artist"),
+            (cleaned_query, wavelink.TrackSource.YouTube, True, "Artist"),
+            (cleaned_query, wavelink.TrackSource.SoundCloud, False, "SoundCloud Artist"),
+            (cleaned_query, "spsearch", True, "Artist"),
+            (cleaned_query, "amsearch", True, "Artist"),
+        ]
         if search_target.lower() != cleaned_query.lower():
-            try:
-                results = await asyncio.wait_for(
-                    wavelink.Playable.search(search_target, source=wavelink.TrackSource.YouTube),
-                    timeout=5.0,
-                )
-                if results:
-                    candidates = results if isinstance(results, list) else results.tracks
-                    best_cand = None
-                    best_score = -999.0
-                    for idx, cand in enumerate(candidates[:5]):
-                        c_dur = int((cand.length or 0) / 1000)
-                        sc = score_candidate(cand.title or "", cand.author or "", search_target, duration=c_dur, rank=idx)
-                        if sc > best_score:
-                            best_score = sc
-                            best_cand = cand
-                    if best_cand and best_score > 0:
-                        top = best_cand
-                        thumb = top.artwork or (f"https://i.ytimg.com/vi/{top.identifier}/hqdefault.jpg" if getattr(top, "identifier", None) else None)
-                        trk = Track(
-                            title=top.title or search_target,
-                            author=top.author or "Artist",
-                            url=orig_spotify_url or top.uri or orig_yt_url or raw_q,
-                            stream_url="",
-                            duration=int((top.length or 0) / 1000),
-                            thumbnail=thumb,
-                            requester=requester,
-                            is_autoplay=is_autoplay,
-                            query=raw_q,
-                        )
-                        trk._playable = top
-                        _set_search_cache(cache_key, (now, trk))
-                        return trk
-            except Exception as e:
-                logger.debug(f"Raw query fallback notice: {e}")
+            source_cascade.append((search_target, wavelink.TrackSource.YouTube, False, "Artist"))
 
-        # ── Priority 4: JioSaavn Fallback Engine (only if YouTube yielded no results) ──
+        for q_str, src, is_cat, fb_artist in source_cascade:
+            trk = await cls._search_lavalink_source(
+                q_str,
+                src,
+                requester=requester,
+                is_autoplay=is_autoplay,
+                raw_q=raw_q,
+                url_override=url_override,
+                thumb_override=orig_yt_thumb,
+                fallback_artist=fb_artist,
+                is_music_catalog=is_cat,
+                timeout=4.0,
+            )
+            if trk:
+                _set_search_cache(cache_key, (now, trk))
+                return trk
+
+        # Final Emergency Fallback: JioSaavn (non-YouTube URLs) or direct yt-dlp info (rare/all-node failure)
         if not orig_yt_url:
             try:
                 saavn_q = search_target or cleaned_query or raw_q
@@ -417,43 +351,6 @@ class NativeExtractor:
                     return saavn_trk
             except Exception as e:
                 logger.debug(f"JioSaavn fallback search notice: {e}")
-
-        # ── Priority 5: SoundCloud via Lavalink ──
-        try:
-            sc_target = cleaned_query or search_target or raw_q
-            results = await asyncio.wait_for(
-                wavelink.Playable.search(sc_target, source=wavelink.TrackSource.SoundCloud),
-                timeout=5.0,
-            )
-            if results:
-                candidates = results if isinstance(results, list) else results.tracks
-                best_cand = None
-                best_score = -999.0
-                for idx, cand in enumerate(candidates[:5]):
-                    c_dur = int((cand.length or 0) / 1000)
-                    sc = score_candidate(cand.title or "", cand.author or "", sc_target, duration=c_dur, rank=idx)
-                    if sc > best_score:
-                        best_score = sc
-                        best_cand = cand
-                if best_cand and best_score > 0:
-                    top = best_cand
-                    thumb = top.artwork or "https://cdn.discordapp.com/embed/avatars/0.png"
-                    trk = Track(
-                        title=top.title or sc_target,
-                        author=top.author or "SoundCloud Artist",
-                        url=orig_spotify_url or top.uri or raw_q,
-                        stream_url="",
-                        duration=int((top.length or 0) / 1000),
-                        thumbnail=thumb,
-                        requester=requester,
-                        is_autoplay=is_autoplay,
-                        query=raw_q,
-                    )
-                    trk._playable = top
-                    _SEARCH_CACHE[cache_key] = (now, trk)
-                    return trk
-        except Exception as e:
-            logger.debug(f"SoundCloud fallback search notice: {e}")
 
         return None
 

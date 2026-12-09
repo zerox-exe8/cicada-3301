@@ -56,6 +56,9 @@ LAVALINK_PLAY_TIMEOUT = 12.0
 # Budget for the node websocket handshake (it shares the same session).
 LAVALINK_CONNECT_TIMEOUT = 10.0
 
+# Budget for Discord Voice Gateway + DAVE MLS handshake (channel.connect).
+LAVALINK_VOICE_CONNECT_TIMEOUT = 8.0
+
 # Overall budget for resolving a playable (search cascade across several
 # strategies). Without this a single unresolvable track could keep the caller
 # waiting for well over a minute.
@@ -134,6 +137,13 @@ def is_node_in_cooldown(uri: str) -> bool:
         _node_cooldowns.pop(uri.rstrip("/"), None)
         return False
     return True
+
+
+def report_node_failure(node_or_uri: Any, cooldown_seconds: float = _NODE_COOLDOWN_SECONDS) -> None:
+    """Mark an active wavelink.Node or URI string unhealthy after DAVE 4017 or stream failure."""
+    uri = node_or_uri if isinstance(node_or_uri, str) else getattr(node_or_uri, "uri", "")
+    if uri:
+        mark_node_unhealthy(str(uri), cooldown_seconds=cooldown_seconds)
 
 
 def candidates() -> list[tuple[str, str]]:
@@ -536,24 +546,85 @@ async def probe_candidate_node(
         return False, err_text(e)
 
 
+async def _score_node_capabilities(
+    uri: str,
+    password: str,
+    timeout: float = 4.5,
+    user_id: str = "100000000000000001",
+) -> tuple[bool, int, float, str]:
+    """Quickly verify websocket 'ready' + /v4/info and score node for DAVE + multi-source support."""
+    headers = {
+        "Authorization": password,
+        "User-Id": str(user_id),
+        "Client-Name": "Wavelink/3.5.2",
+    }
+    t0 = time.monotonic()
+    try:
+        timeout_cfg = aiohttp.ClientTimeout(total=timeout, connect=min(timeout, 3.5))
+        async with aiohttp.ClientSession(timeout=timeout_cfg) as session:
+            async with session.ws_connect(_ws_url(uri), headers=headers) as ws:
+                ready_found = False
+                while time.monotonic() - t0 < timeout:
+                    msg = await asyncio.wait_for(ws.receive(), timeout=timeout)
+                    if msg.type is not aiohttp.WSMsgType.TEXT:
+                        break
+                    payload = json.loads(msg.data)
+                    op = payload.get("op")
+                    if op == "ready":
+                        ready_found = True
+                        break
+                    if op != "stats":
+                        break
+                if not ready_found:
+                    return False, 0, 9999.0, "websocket did not deliver 'ready' op"
+
+            async with session.get(f"{uri.rstrip('/')}/v4/info", headers=headers, timeout=timeout) as resp:
+                if resp.status != 200:
+                    return False, 0, 9999.0, f"REST /v4/info returned HTTP {resp.status}"
+                info = json.loads(await resp.text())
+    except aiohttp.WSServerHandshakeError as e:
+        return False, 0, 9999.0, f"websocket rejected with HTTP {e.status}"
+    except asyncio.TimeoutError:
+        return False, 0, 9999.0, "node handshake timed out"
+    except Exception as e:
+        return False, 0, 9999.0, err_text(e)
+
+    latency_ms = (time.monotonic() - t0) * 1000.0
+    sources = {str(s).lower() for s in (info.get("sourceManagers") or [])}
+    plugins = {
+        str(p.get("name") or "").lower()
+        for p in (info.get("plugins") or [])
+        if isinstance(p, dict)
+    }
+    semver = str((info.get("version") or {}).get("semver") or "")
+
+    score = 100
+    is_dave_ready = ("marian" in plugins) or semver.startswith(("4.2.", "4.3.", "4.4.", "4.5.", "5."))
+    if is_dave_ready:
+        score += 60
+    if "lavasrc-plugin" in plugins or ("deezer" in sources and "spotify" in sources):
+        score += 45
+    if "youtube" in sources:
+        score += 15
+    if "soundcloud" in sources:
+        score += 10
+    if "jiosaavn" in sources or "jiosaavn-plugin" in plugins:
+        score += 5
+    score += max(0, 30 - int(latency_ms / 150.0))
+    return True, score, latency_ms, "ready"
+
+
 async def connect_lavalink_node(
     bot: Optional["discord.Client"] = None,
     *,
     inactive_player_timeout: Optional[int] = None,
     allow_discovery: bool = True,
-) -> wavelink.Node:
+) -> Optional[wavelink.Node]:
     """
-    Connect to the first reachable Lavalink node.
+    Connect to the healthiest, fastest DAVE-ready Lavalink/NodeLink/Marian node.
 
-    Order:
-      1. configured nodes NOT currently in failure cooldown (primary then fallbacks)
-      2. cooling-down configured nodes (second pass only if every healthy candidate failed)
-      3. a working node discovered from the community directory (if enabled)
-
-    Wavelink's ``Pool.connect`` swallows connection errors and only registers
-    the node on success, so the real connection state is verified explicitly
-    afterwards. A node is only accepted when its websocket delivers the 'ready'
-    op AND its REST API answers - a node whose REST is hung cannot play music.
+    Probes non-cooling configured candidates in parallel so a single dead primary
+    never wastes 8-10s sequentially, and ranks alive nodes by DAVE + multi-source support.
     """
     from src.core.config import Config
 
@@ -570,9 +641,6 @@ async def connect_lavalink_node(
             return None
         tried.add(uri)
 
-        # Fast pre-flight. A node whose websocket is rejected answers in a
-        # fraction of a second, while a full connect attempt would burn the
-        # whole connect timeout before failing.
         ws_ok, ws_reason = await check_websocket(uri, password)
         if not ws_ok:
             mark_node_unhealthy(uri)
@@ -594,8 +662,6 @@ async def connect_lavalink_node(
         except Exception as e:
             reason = err_text(e)
         else:
-            # Pool.connect logs connection errors instead of raising them, so the
-            # real state has to be verified explicitly.
             for _ in range(10):
                 if node.status == wavelink.NodeStatus.CONNECTED:
                     break
@@ -616,7 +682,6 @@ async def connect_lavalink_node(
         logger.warning(f"Lavalink node {uri} could not be used: {reason}")
         return None
 
-    # 1 + 2: configured nodes ordered by health cooldown first
     cands = candidates()
     if not cands and not (allow_discovery and Config.LAVALINK_AUTO_DISCOVER):
         logger.warning(
@@ -628,12 +693,31 @@ async def connect_lavalink_node(
     healthy_first = [pair for pair in cands if not is_node_in_cooldown(pair[0])]
     cooling_pass = [pair for pair in cands if is_node_in_cooldown(pair[0])]
 
-    for uri, password in healthy_first + cooling_pass:
+    if len(healthy_first) > 1:
+        probe_results = await asyncio.gather(
+            *[_score_node_capabilities(u, pw, timeout=4.5) for u, pw in healthy_first],
+            return_exceptions=True,
+        )
+        scored_alive: list[tuple[int, float, tuple[str, str]]] = []
+        for pair, res in zip(healthy_first, probe_results):
+            if isinstance(res, tuple) and res[0]:
+                _, sc, ms, _ = res
+                scored_alive.append((sc, ms, pair))
+            else:
+                reason = res[3] if isinstance(res, tuple) else err_text(res) if isinstance(res, BaseException) else "probe failed"
+                mark_node_unhealthy(pair[0])
+                failures.append(f"{pair[0]} -> {reason}")
+                logger.warning(f"Lavalink node {pair[0]} skipped during parallel preflight: {reason}")
+        scored_alive.sort(key=lambda item: (-item[0], item[1]))
+        ordered_candidates = [item[2] for item in scored_alive] + cooling_pass
+    else:
+        ordered_candidates = healthy_first + cooling_pass
+
+    for uri, password in ordered_candidates:
         node = await _try(uri, password)
         if node is not None:
             return node
 
-    # 3: community directory - only when it is enabled and no configured node worked
     if allow_discovery and Config.LAVALINK_AUTO_DISCOVER:
         discovered = await discover_working_node()
         if discovered is not None:
@@ -642,5 +726,5 @@ async def connect_lavalink_node(
                 return node
 
     detail = "; ".join(failures) if failures else "no URI configured"
-    logger.warning(f"No reachable Lavalink node ({detail}). Audio streaming disabled.")
+    logger.warning(f"No reachable Lavalink node ({detail}). Falling back to direct engine when needed.")
     return None

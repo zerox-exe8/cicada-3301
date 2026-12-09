@@ -120,7 +120,7 @@ class KyroPlayer(wavelink.Player):
     async def connect(
         self,
         *,
-        timeout: float = 4.0,
+        timeout: float = 8.0,
         reconnect: bool = True,
         self_deaf: bool = False,
         self_mute: bool = False,

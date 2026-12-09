@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING, Optional
 import discord
 from discord.ext import commands
 
-from src.cogs.music._extractor import NativeExtractor, is_playlist_url, score_candidate
+from src.cogs.music._direct_voice import extract_direct_track
+from src.cogs.music._extractor import NativeExtractor, is_playlist_url, pick_best_playable
 from src.cogs.music._models import Track
 from src.utils.containers import KyroContainer, edit_container_response, send_container_response
 from src.utils.tasks import create_tracked_task
@@ -540,93 +541,60 @@ async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] =
             except Exception as e:
                 logger.debug(f"Direct URL search notice: {e}")
 
-        # Case B: NativeExtractor (High-Speed Lavalink YouTube Music / YouTube Engine)
+        # Case B: NativeExtractor (Multi-Source: YouTubeMusic -> Deezer -> YouTube -> SoundCloud -> Spotify/Apple -> JioSaavn)
         if not track:
             try:
                 track = await asyncio.wait_for(
                     NativeExtractor.extract(lookup_target, requester=ctx.author.display_name),
-                    timeout=15.0
+                    timeout=18.0,
                 )
             except Exception as e:
                 logger.debug(f"NativeExtractor search notice: {e}")
 
-        # Fast Fallback: Direct YouTube Search via Lavalink (only if NativeExtractor missed)
+        # Case C: Direct Lavalink Catalog Fallbacks if NativeExtractor returned None
         if not track and not is_direct_url:
-            try:
-                results = await asyncio.wait_for(
-                    wavelink.Playable.search(lookup_target, source=wavelink.TrackSource.YouTube),
-                    timeout=5.0
-                )
-                if results and not isinstance(results, wavelink.Playlist):
-                    candidates = results if isinstance(results, list) else getattr(results, "tracks", [results])
-                    best_cand = None
-                    best_score = -999.0
-                    for idx, cand in enumerate(candidates[:5]):
-                        c_dur = int((cand.length or 0) / 1000)
-                        sc = score_candidate(cand.title or "", cand.author or "", lookup_target, duration=c_dur, rank=idx)
-                        if sc > best_score:
-                            best_score = sc
-                            best_cand = cand
-                    if best_cand and best_score > 0:
-                        top_p = best_cand
-                        track = Track(
-                            title=top_p.title or "Unknown Track",
-                            author=top_p.author or "Unknown Artist",
-                            url=top_p.uri or query,
-                            stream_url="",
-                            duration=int((top_p.length or 0) / 1000),
-                            thumbnail=top_p.artwork,
-                            requester=ctx.author.display_name,
-                            requester_id=ctx.author.id,
-                            query=query,
-                        )
-                        track._playable = top_p
-            except Exception as e:
-                logger.debug(f"YouTube fallback search notice: {e}")
+            for fb_source, fb_artist, is_cat in (
+                (wavelink.TrackSource.YouTube, "Artist", False),
+                ("dzsearch", "Artist", True),
+                (wavelink.TrackSource.SoundCloud, "SoundCloud Artist", False),
+                ("spsearch", "Artist", True),
+            ):
+                try:
+                    results = await asyncio.wait_for(
+                        wavelink.Playable.search(lookup_target, source=fb_source),
+                        timeout=4.5,
+                    )
+                    if results and not isinstance(results, wavelink.Playlist):
+                        cands = results if isinstance(results, list) else getattr(results, "tracks", [results])
+                        top_p = pick_best_playable(list(cands), lookup_target, is_music_catalog=is_cat)
+                        if top_p:
+                            track = Track(
+                                title=getattr(top_p, "title", None) or "Unknown Track",
+                                author=getattr(top_p, "author", None) or fb_artist,
+                                url=getattr(top_p, "uri", None) or query,
+                                stream_url="",
+                                duration=int((getattr(top_p, "length", 0) or 0) / 1000),
+                                thumbnail=getattr(top_p, "artwork", None),
+                                requester=ctx.author.display_name,
+                                requester_id=ctx.author.id,
+                                query=query,
+                            )
+                            track._playable = top_p
+                            break
+                except Exception as e:
+                    logger.debug(f"Fallback search notice ({fb_source}): {e}")
 
-        # High-Fidelity Fallback: JioSaavn Unblocked Audio Engine (Akamai CDN)
-        if not track and not is_direct_url:
+        # Case D: Node-Free Direct Failsafe (yt-dlp + Audius + JioSaavn) if all external nodes failed
+        if not track:
             try:
                 track = await asyncio.wait_for(
-                    NativeExtractor._extract_jiosaavn(lookup_target, requester=ctx.author.display_name),
-                    timeout=5.0
+                    extract_direct_track(lookup_target, requester=ctx.author.display_name),
+                    timeout=12.0,
                 )
+                if track:
+                    track.requester_id = ctx.author.id
             except Exception as e:
-                logger.debug(f"JioSaavn search notice in play.py: {e}")
-
-        # Final Fallback: SoundCloud via Lavalink
-        if not track and not is_direct_url:
-            try:
-                results = await asyncio.wait_for(
-                    wavelink.Playable.search(lookup_target, source=wavelink.TrackSource.SoundCloud),
-                    timeout=5.0
-                )
-                if results and not isinstance(results, wavelink.Playlist):
-                    candidates = results if isinstance(results, list) else getattr(results, "tracks", [results])
-                    best_cand = None
-                    best_score = -999.0
-                    for idx, cand in enumerate(candidates[:5]):
-                        c_dur = int((cand.length or 0) / 1000)
-                        sc = score_candidate(cand.title or "", cand.author or "", lookup_target, duration=c_dur, rank=idx)
-                        if sc > best_score:
-                            best_score = sc
-                            best_cand = cand
-                    if best_cand and best_score > 0:
-                        top_p = best_cand
-                        track = Track(
-                            title=top_p.title or "Unknown Track",
-                            author=top_p.author or "SoundCloud Artist",
-                            url=top_p.uri or query,
-                            stream_url="",
-                            duration=int((top_p.length or 0) / 1000),
-                            thumbnail=top_p.artwork,
-                            requester=ctx.author.display_name,
-                            requester_id=ctx.author.id,
-                            query=query,
-                        )
-                        track._playable = top_p
-            except Exception as e:
-                logger.debug(f"SoundCloud fallback search notice: {e}")
+                logger.debug(f"Direct failsafe extract notice: {e}")
 
         # If still no track found, edit the searching message to inform user
         if not track:

@@ -57,6 +57,8 @@ class Music(commands.Cog):
         self.analytics = MusicAnalytics(bot)
         self.agent = MusicAgent(bot, self)
         bot._music_agent = self.agent
+        # Per-node sliding timestamps of recent track failures for auto-rotation
+        self._node_error_strikes: dict[str, list[float]] = {}
         # Register persistent view for button interactions
         self.bot.add_view(MusicControlView(bot, None))
 
@@ -257,6 +259,21 @@ class Music(commands.Cog):
             )
         # Note: Do NOT call player.on_track_end here! Lavalink emits TrackEndEvent(reason='loadFailed')
         # immediately following TrackExceptionEvent, which handles recovery without race conditions.
+        node = getattr(player_obj, "node", None) if player_obj else None
+        node_uri = str(getattr(node, "uri", "") or "").rstrip("/")
+        if node_uri and hasattr(self, "_node_error_strikes"):
+            now = time.monotonic()
+            strikes = [t for t in self._node_error_strikes.get(node_uri, []) if now - t < 45.0]
+            strikes.append(now)
+            self._node_error_strikes[node_uri] = strikes
+            if len(strikes) >= 3:
+                from src.core.lavalink import candidates, is_node_in_cooldown, report_node_failure
+                if any(not is_node_in_cooldown(u) and u.rstrip("/") != node_uri for u, _ in candidates()):
+                    self._node_error_strikes[node_uri] = []
+                    report_node_failure(node_uri)
+                    logger.warning(f"Lavalink node {node_uri} hit 3 stream exceptions in 45s; rotating node.")
+                    if hasattr(self, "agent") and self.agent:
+                        create_tracked_task(self.agent.heal_node(force=True), name="music_rotate_node")
 
     @commands.Cog.listener()
     async def on_wavelink_track_stuck(self, payload: Any) -> None:
@@ -328,14 +345,20 @@ class Music(commands.Cog):
             return
 
         if player.current is not None or getattr(player, "is_247", False) or player.queue:
+            # Close codes 4017 (Discord DAVE E2EE required), 4016, 4006 indicate the current
+            # Lavalink node cannot sustain the encrypted voice session; rotate nodes instead of looping.
+            dave_or_voice_fault = code in (4017, 4016, 4006)
+            if dave_or_voice_fault:
+                from src.core.lavalink import report_node_failure
+                report_node_failure(getattr(player_obj, "node", None))
             logger.warning(
                 f"Guild {guild.id}: Discord voice socket closed (code={code}) while still in #{vc_ch.name}; "
-                "scheduling silent auto-resync."
+                f"scheduling auto-resync (rotate_node={dave_or_voice_fault})."
             )
             create_tracked_task(
                 player.resync_active_session(
                     reason=f"Discord voice socket {code}",
-                    session_expired=False,
+                    session_expired=dave_or_voice_fault,
                     target_channel=vc_ch,
                 ),
                 name=f"music_ws_close_heal_{guild.id}",

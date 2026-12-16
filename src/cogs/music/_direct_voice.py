@@ -35,6 +35,24 @@ def resolve_ffmpeg_executable() -> str:
         return "ffmpeg"
 
 
+def is_direct_engine_available() -> bool:
+    """Return True if discord.py DAVE E2EE voice transport and an FFmpeg binary are available."""
+    try:
+        import discord.voice_client as _dvc
+        if not getattr(_dvc, "has_nacl", False) or not getattr(_dvc, "has_dave", False):
+            return False
+    except Exception:
+        return False
+
+    if shutil.which("ffmpeg"):
+        return True
+    try:
+        import imageio_ffmpeg
+        return bool(imageio_ffmpeg.get_ffmpeg_exe())
+    except Exception:
+        return False
+
+
 async def _fetch_audius_stream(query: str) -> Optional[dict[str, Any]]:
     """Query Audius open decentralized catalog as an unblocked stream backup."""
     q = (query or "").strip()
@@ -69,13 +87,12 @@ async def _fetch_audius_stream(query: str) -> Optional[dict[str, Any]]:
     return None
 
 
-async def _extract_ytdlp_info(query_or_url: str) -> Optional[dict[str, Any]]:
+async def _extract_ytdlp_info(query_or_url: str, *, timeout: float = 5.5) -> Optional[dict[str, Any]]:
     """Extract metadata and direct audio stream URL via yt-dlp without downloading."""
-    target = (query_or_url or "").strip()
-    if not target:
+    raw = (query_or_url or "").strip()
+    if not raw:
         return None
-    if not target.startswith(("http://", "https://")):
-        target = f"ytsearch1:{target}"
+    targets = [raw] if raw.startswith(("http://", "https://")) else [f"ytsearch1:{raw}", f"scsearch1:{raw}"]
 
     opts = {
         "format": "bestaudio/best",
@@ -83,12 +100,12 @@ async def _extract_ytdlp_info(query_or_url: str) -> Optional[dict[str, Any]]:
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
-        "socket_timeout": 8,
+        "socket_timeout": 5,
         "ignoreerrors": True,
         "source_address": "0.0.0.0",
     }
 
-    def _run() -> Optional[dict[str, Any]]:
+    def _run_one(target: str) -> Optional[dict[str, Any]]:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(target, download=False)
             if not info:
@@ -102,15 +119,18 @@ async def _extract_ytdlp_info(query_or_url: str) -> Optional[dict[str, Any]]:
                 return None
             return info
 
-    try:
-        return await asyncio.wait_for(asyncio.to_thread(_run), timeout=10.0)
-    except Exception as e:
-        logger.debug(f"yt-dlp direct extract notice for '{query_or_url}': {e}")
-        return None
+    for target in targets:
+        try:
+            res = await asyncio.wait_for(asyncio.to_thread(_run_one, target), timeout=timeout)
+            if res and res.get("url"):
+                return res
+        except Exception as e:
+            logger.debug(f"yt-dlp direct extract notice for '{target}': {e}")
+    return None
 
 
 async def extract_direct_track(query: str, *, requester: str = "DJ / AutoPlay") -> Optional[Track]:
-    """Resolve a playable Track completely without Lavalink via yt-dlp -> Audius -> JioSaavn."""
+    """Resolve a playable Track completely without Lavalink via yt-dlp -> JioSaavn -> Audius."""
     clean_q = (query or "").strip()
     if not clean_q:
         return None
@@ -135,6 +155,12 @@ async def extract_direct_track(query: str, *, requester: str = "DJ / AutoPlay") 
             query=clean_q,
         )
 
+    from src.cogs.music._extractor import NativeExtractor
+    saavn_trk = await NativeExtractor._extract_jiosaavn(lookup_q, requester=requester, is_autoplay=False)
+    if saavn_trk and saavn_trk.stream_url:
+        saavn_trk.query = clean_q
+        return saavn_trk
+
     audius = await _fetch_audius_stream(lookup_q)
     if audius and audius.get("stream_url"):
         return Track(
@@ -147,12 +173,6 @@ async def extract_direct_track(query: str, *, requester: str = "DJ / AutoPlay") 
             requester=requester,
             query=clean_q,
         )
-
-    from src.cogs.music._extractor import NativeExtractor
-    saavn_trk = await NativeExtractor._extract_jiosaavn(lookup_q, requester=requester)
-    if saavn_trk and saavn_trk.stream_url:
-        saavn_trk.query = clean_q
-        return saavn_trk
 
     return None
 
@@ -172,15 +192,15 @@ async def resolve_direct_stream_url(track: Track) -> Optional[str]:
             return track.stream_url
 
     search_q = track.query or f"{track.title} {track.author}".strip()
+    from src.cogs.music._extractor import NativeExtractor
+    saavn_trk = await NativeExtractor._extract_jiosaavn(search_q, requester=track.requester, is_autoplay=False)
+    if saavn_trk and saavn_trk.stream_url:
+        track.stream_url = saavn_trk.stream_url
+        return track.stream_url
+
     audius = await _fetch_audius_stream(search_q)
     if audius and audius.get("stream_url"):
         track.stream_url = audius["stream_url"]
-        return track.stream_url
-
-    from src.cogs.music._extractor import NativeExtractor
-    saavn_trk = await NativeExtractor._extract_jiosaavn(search_q, requester=track.requester)
-    if saavn_trk and saavn_trk.stream_url:
-        track.stream_url = saavn_trk.stream_url
         return track.stream_url
 
     return None
@@ -196,6 +216,7 @@ class DirectVoiceAdapter:
         self._volume: int = 100
         self._started_at: Optional[float] = None
         self._base_ms: int = 0
+        self._track_duration_ms: int = 0
         self._suppress_after: bool = False
 
     @property
@@ -240,6 +261,7 @@ class DirectVoiceAdapter:
 
         self._volume = max(0, min(150, int(volume)))
         self._base_ms = max(0, int(start))
+        self._track_duration_ms = max(0, int(getattr(track_or_url, "duration", 0) or 0) * 1000)
         self._started_at = None if paused else time.monotonic()
 
         vol_scale = max(0.0, min(1.5, self._volume / 100.0))
@@ -265,7 +287,13 @@ class DirectVoiceAdapter:
             if self._suppress_after:
                 self._suppress_after = False
                 return
-            reason = "loadFailed" if err else "finished"
+            played_ms = self.position
+            premature_eof = (
+                err is None
+                and self._track_duration_ms >= 20_000
+                and played_ms < 2_500
+            )
+            reason = "loadFailed" if (err or premature_eof) else "finished"
             loop = getattr(self._bot, "loop", None)
             if loop and not loop.is_closed() and self._guild_player:
                 loop.call_soon_threadsafe(

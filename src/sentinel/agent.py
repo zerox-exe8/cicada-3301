@@ -55,6 +55,7 @@ class KyroSentinel:
         self._last_circuit_reset: float = time.time()
         self._last_alert_time: dict[str, float] = {}
         self._lavalink_breaker_open: bool = False
+        self._last_lavalink_heal_attempt: float = 0.0
         self._event_loop_lag_ms: float = 0.0
         self._session: Optional[aiohttp.ClientSession] = None
         self._zombie_voice_candidates: dict[int, float] = {}
@@ -500,6 +501,9 @@ class KyroSentinel:
         ):
             return
 
+        if self._lavalink_breaker_open and (time.time() - self._last_lavalink_heal_attempt) < 180.0:
+            return
+
         import wavelink
         try:
             node = wavelink.Pool.get_node()
@@ -524,13 +528,28 @@ class KyroSentinel:
                     reason="Node reports CONNECTED but its REST API is unresponsive after retry"
                 )
 
+    def _music_failover_context(self) -> tuple[int, bool]:
+        """Return (active_lavalink_players, direct_dave_available) for dual-engine incident grading."""
+        from src.cogs.music._direct_voice import DirectVoiceAdapter, is_direct_engine_available
+
+        active_lavalink_players = 0
+        music_cog = self.bot.get_cog("Music")
+        if music_cog and hasattr(music_cog, "controller"):
+            for p in music_cog.controller.players.values():
+                if getattr(p, "is_playing", False) and not isinstance(
+                    getattr(p, "voice_client", None), DirectVoiceAdapter
+                ):
+                    active_lavalink_players += 1
+        return active_lavalink_players, is_direct_engine_available()
+
     async def _trigger_lavalink_reconnect(self, reason: str) -> None:
-        """Auto-reconnect Lavalink node with circuit breaker protection."""
+        """Auto-reconnect Lavalink node with circuit breaker and Dual-Engine awareness."""
         cb_key = "lavalink_node"
         fails = self._circuit_breakers.get(cb_key, 0) + 1
         self._circuit_breakers[cb_key] = fails
 
         if fails <= 3:
+            self._last_lavalink_heal_attempt = time.time()
             logger.warning(f"Sentinel: Lavalink node offline ({reason}), auto-reconnecting...")
             try:
                 await self.heal_lavalink()
@@ -545,43 +564,55 @@ class KyroSentinel:
                     resolved=True,
                 )
             except Exception as e:
-                # Idle protection: Do not panic or spam critical developer alerts if no server is playing music
-                active_players = 0
-                music_cog = self.bot.get_cog("Music")
-                if music_cog and hasattr(music_cog, "controller"):
-                    active_players = sum(1 for p in music_cog.controller.players.values() if getattr(p, "is_playing", False))
-
-                severity = IncidentSeverity.CRITICAL if active_players > 0 else IncidentSeverity.WARNING
-                self.record_incident(
-                    SubsystemType.MUSIC,
-                    severity,
-                    "Lavalink Node Unreachable",
-                    err_text(e),
-                    action_taken=(
-                        "Tried every configured node (primary + fallbacks). "
-                        "Audio playback stays offline until one answers."
-                    ),
-                    resolved=False,
-                )
+                active_lavalink, direct_ok = self._music_failover_context()
+                if direct_ok and active_lavalink == 0:
+                    self.record_incident(
+                        SubsystemType.MUSIC,
+                        IncidentSeverity.WARNING,
+                        "Lavalink Standby (Direct DAVE Active)",
+                        err_text(e),
+                        action_taken=(
+                            "External Lavalink nodes unavailable; Direct DAVE Engine ready for playback "
+                            "while background node checks continue."
+                        ),
+                        resolved=True,
+                    )
+                else:
+                    severity = IncidentSeverity.CRITICAL if (active_lavalink > 0 or not direct_ok) else IncidentSeverity.WARNING
+                    self.record_incident(
+                        SubsystemType.MUSIC,
+                        severity,
+                        "Lavalink Node Unreachable",
+                        err_text(e),
+                        action_taken=(
+                            "Tried every configured node (primary + fallbacks) and Direct DAVE Engine check. "
+                            "Immediate intervention recommended."
+                        ),
+                        resolved=False,
+                    )
         else:
-            # Only report the tripped breaker once per open window, otherwise the
-            # 30s watchdog loop floods the incident buffer and the health report.
             if not self._lavalink_breaker_open:
                 self._lavalink_breaker_open = True
-                active_players = 0
-                music_cog = self.bot.get_cog("Music")
-                if music_cog and hasattr(music_cog, "controller"):
-                    active_players = sum(1 for p in music_cog.controller.players.values() if getattr(p, "is_playing", False))
-
-                severity = IncidentSeverity.CRITICAL if active_players > 0 else IncidentSeverity.WARNING
-                self.record_incident(
-                    SubsystemType.MUSIC,
-                    severity,
-                    "Lavalink Circuit Breaker Tripped",
-                    f"Lavalink reconnect failed {fails} times ({reason})",
-                    action_taken="Circuit breaker open, awaiting server restore",
-                    resolved=False,
-                )
+                active_lavalink, direct_ok = self._music_failover_context()
+                if direct_ok and active_lavalink == 0:
+                    self.record_incident(
+                        SubsystemType.MUSIC,
+                        IncidentSeverity.WARNING,
+                        "Lavalink Circuit Breaker Standby",
+                        f"Lavalink reconnect paused after {fails} attempts ({reason})",
+                        action_taken="Circuit breaker cooling down; Direct DAVE Engine remains ready.",
+                        resolved=True,
+                    )
+                else:
+                    severity = IncidentSeverity.CRITICAL if (active_lavalink > 0 or not direct_ok) else IncidentSeverity.WARNING
+                    self.record_incident(
+                        SubsystemType.MUSIC,
+                        severity,
+                        "Lavalink Circuit Breaker Tripped",
+                        f"Lavalink reconnect failed {fails} times ({reason})",
+                        action_taken="Circuit breaker open, awaiting server restore",
+                        resolved=False,
+                    )
 
     def _check_gateway_health(self) -> None:
         """Monitor Discord WebSocket latency."""

@@ -145,6 +145,8 @@ class NativeExtractor:
                 wavelink.Playable.search(query_str, source=source),
                 timeout=timeout,
             )
+        except wavelink.InvalidNodeException:
+            raise
         except Exception as e:
             logger.debug(f"Lavalink search notice ({source}) for '{query_str}': {e}")
             return None
@@ -315,19 +317,25 @@ class NativeExtractor:
         if search_target.lower() != cleaned_query.lower():
             source_cascade.append((search_target, wavelink.TrackSource.YouTube, False, "Artist"))
 
+        lavalink_offline = False
         for q_str, src, is_cat, fb_artist in source_cascade:
-            trk = await cls._search_lavalink_source(
-                q_str,
-                src,
-                requester=requester,
-                is_autoplay=is_autoplay,
-                raw_q=raw_q,
-                url_override=url_override,
-                thumb_override=orig_yt_thumb,
-                fallback_artist=fb_artist,
-                is_music_catalog=is_cat,
-                timeout=4.0,
-            )
+            try:
+                trk = await cls._search_lavalink_source(
+                    q_str,
+                    src,
+                    requester=requester,
+                    is_autoplay=is_autoplay,
+                    raw_q=raw_q,
+                    url_override=url_override,
+                    thumb_override=orig_yt_thumb,
+                    fallback_artist=fb_artist,
+                    is_music_catalog=is_cat,
+                    timeout=4.0,
+                )
+            except wavelink.InvalidNodeException:
+                lavalink_offline = True
+                logger.debug("No connected Lavalink node; skipping remaining Lavalink search sources.")
+                break
             if trk:
                 _set_search_cache(cache_key, (now, trk))
                 return trk
@@ -341,12 +349,13 @@ class NativeExtractor:
                     timeout=3.5,
                 )
                 if saavn_trk and saavn_trk.stream_url:
-                    try:
-                        p_res = await asyncio.wait_for(wavelink.Playable.search(saavn_trk.stream_url), timeout=3.5)
-                        if p_res:
-                            saavn_trk._playable = p_res[0] if isinstance(p_res, list) else p_res.tracks[0]
-                    except Exception as p_err:
-                        logger.debug(f"Direct stream URL playable search notice: {p_err}")
+                    if not lavalink_offline:
+                        try:
+                            p_res = await asyncio.wait_for(wavelink.Playable.search(saavn_trk.stream_url), timeout=3.5)
+                            if p_res:
+                                saavn_trk._playable = p_res[0] if isinstance(p_res, list) else p_res.tracks[0]
+                        except Exception as p_err:
+                            logger.debug(f"Direct stream URL playable search notice: {p_err}")
                     _set_search_cache(cache_key, (now, saavn_trk))
                     return saavn_trk
             except Exception as e:

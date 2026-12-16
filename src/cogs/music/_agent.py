@@ -302,30 +302,31 @@ class MusicAgent:
 
     async def audio_engine_status(self) -> tuple[bool, str]:
         """
-        Check whether the Lavalink audio engine can actually serve a stream.
-
-        Returns (available, reason). A node that is missing, disconnected or
-        whose REST API does not answer cannot play anything, no matter what the
-        voice gateway thinks.
+        Check whether audio streaming can serve a stream (Lavalink primary or Direct DAVE failsafe).
         """
         import wavelink
 
+        from src.cogs.music._direct_voice import is_direct_engine_available
+
+        lavalink_err = "no Lavalink node is connected"
         try:
             node = wavelink.Pool.get_node()
         except Exception:
-            return False, "no Lavalink node is connected"
+            node = None
 
-        if node is None:
-            return False, "no Lavalink node is connected"
+        if node is not None:
+            status = getattr(node.status, "name", node.status)
+            if status != "CONNECTED":
+                lavalink_err = f"Lavalink node is {status}"
+            elif not await probe_node(node):
+                lavalink_err = "Lavalink node REST API is unresponsive"
+            else:
+                return True, f"Lavalink node {node.uri} is ready"
 
-        status = getattr(node.status, "name", node.status)
-        if status != "CONNECTED":
-            return False, f"Lavalink node is {status}"
+        if is_direct_engine_available():
+            return True, f"Direct DAVE Engine ready (Lavalink fallback: {lavalink_err})"
 
-        if not await probe_node(node):
-            return False, "Lavalink node REST API is unresponsive"
-
-        return True, f"Lavalink node {node.uri} is ready"
+        return False, lavalink_err
 
     # ── Universal Command Shield & Exception Handler ──
 

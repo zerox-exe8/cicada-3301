@@ -581,15 +581,17 @@ async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] =
                             )
                             track._playable = top_p
                             break
+                except wavelink.InvalidNodeException:
+                    break
                 except Exception as e:
                     logger.debug(f"Fallback search notice ({fb_source}): {e}")
 
-        # Case D: Node-Free Direct Failsafe (yt-dlp + Audius + JioSaavn) if all external nodes failed
+        # Case D: Node-Free Direct Failsafe (yt-dlp + JioSaavn + Audius) if all external nodes failed
         if not track:
             try:
                 track = await asyncio.wait_for(
                     extract_direct_track(lookup_target, requester=ctx.author.display_name),
-                    timeout=12.0,
+                    timeout=15.0,
                 )
                 if track:
                     track.requester_id = ctx.author.id

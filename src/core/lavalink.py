@@ -57,7 +57,7 @@ LAVALINK_PLAY_TIMEOUT = 12.0
 LAVALINK_CONNECT_TIMEOUT = 10.0
 
 # Budget for Discord Voice Gateway + DAVE MLS handshake (channel.connect).
-LAVALINK_VOICE_CONNECT_TIMEOUT = 8.0
+LAVALINK_VOICE_CONNECT_TIMEOUT = 12.0
 
 # Overall budget for resolving a playable (search cascade across several
 # strategies). Without this a single unresolvable track could keep the caller
@@ -321,7 +321,7 @@ async def fetch_public_nodes(limit: int = 30) -> list[tuple[str, str]]:
 
 async def discover_working_node(timeout: float = 20.0) -> Optional[tuple[str, str]]:
     """
-    Find a public Lavalink node that actually works right now.
+    Find the highest-scoring public Lavalink node that actually works right now.
 
     Every candidate is probed in parallel, so the whole scan costs about as much
     as the slowest single probe instead of the sum of all of them.
@@ -330,19 +330,24 @@ async def discover_working_node(timeout: float = 20.0) -> Optional[tuple[str, st
     if not nodes:
         return None
 
-    async def _probe(uri: str, password: str) -> Optional[str]:
-        ok, _ = await probe_candidate_node(uri, password, timeout=min(timeout, 9.0))
-        return uri if ok else None
-
     results = await asyncio.gather(
-        *[_probe(uri, pw) for uri, pw in nodes],
+        *[_score_node_capabilities(uri, pw, timeout=min(timeout, 8.5)) for uri, pw in nodes],
         return_exceptions=True,
     )
 
-    for (uri, _), result in zip(nodes, results):
-        if isinstance(result, str):
-            logger.info(f"Discovered a working public Lavalink node: {uri}")
-            return uri, dict(nodes)[uri]
+    alive: list[tuple[int, float, tuple[str, str]]] = []
+    for pair, res in zip(nodes, results):
+        if isinstance(res, tuple) and res[0]:
+            alive.append((res[1], res[2], pair))
+
+    if alive:
+        alive.sort(key=lambda item: (-item[0], item[1]))
+        chosen_uri, chosen_pw = alive[0][2]
+        logger.info(
+            f"Discovered a working public Lavalink node: {chosen_uri} "
+            f"(score={alive[0][0]}, latency={alive[0][1]:.0f}ms)"
+        )
+        return chosen_uri, chosen_pw
 
     logger.warning("No public Lavalink node passed the full health check.")
     return None
@@ -528,15 +533,22 @@ async def probe_candidate_node(
             if not has_youtube:
                 return False, "node has no YouTube source"
 
-            # Fast test track check: ensure YouTube source isn't blocked on this node
+            # Fast test track check: confirm at least one search source answers without error
             try:
                 import urllib.parse
-                test_url = f"{uri.rstrip('/')}/v4/loadtracks?identifier=" + urllib.parse.quote("ytmsearch:faded")
-                async with session.get(test_url, headers=headers, timeout=min(timeout, 5.0)) as track_resp:
-                    if track_resp.status == 200:
-                        track_data = json.loads(await track_resp.text())
-                        if track_data.get("loadType") == "error":
-                            return False, "node YouTube source returned error"
+                any_source_ok = False
+                last_src_err = False
+                for probe_id in ("ytmsearch:faded", "dzsearch:faded", "scsearch:faded"):
+                    test_url = f"{uri.rstrip('/')}/v4/loadtracks?identifier=" + urllib.parse.quote(probe_id)
+                    async with session.get(test_url, headers=headers, timeout=min(timeout, 5.0)) as track_resp:
+                        if track_resp.status == 200:
+                            track_data = json.loads(await track_resp.text())
+                            if track_data.get("loadType") != "error":
+                                any_source_ok = True
+                                break
+                            last_src_err = True
+                if last_src_err and not any_source_ok:
+                    return False, "node audio sources returned error"
             except Exception as test_err:
                 logger.debug(f"Test track check notice: {test_err}")
 
@@ -549,7 +561,7 @@ async def probe_candidate_node(
 async def _score_node_capabilities(
     uri: str,
     password: str,
-    timeout: float = 4.5,
+    timeout: float = 8.0,
     user_id: str = "100000000000000001",
 ) -> tuple[bool, int, float, str]:
     """Quickly verify websocket 'ready' + /v4/info and score node for DAVE + multi-source support."""
@@ -695,7 +707,7 @@ async def connect_lavalink_node(
 
     if len(healthy_first) > 1:
         probe_results = await asyncio.gather(
-            *[_score_node_capabilities(u, pw, timeout=4.5) for u, pw in healthy_first],
+            *[_score_node_capabilities(u, pw, timeout=8.0) for u, pw in healthy_first],
             return_exceptions=True,
         )
         scored_alive: list[tuple[int, float, tuple[str, str]]] = []

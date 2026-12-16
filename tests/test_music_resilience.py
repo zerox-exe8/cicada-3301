@@ -227,3 +227,77 @@ async def test_direct_dave_failsafe_adapter_playback_and_connect() -> None:
     await player.voice_client.skip()
     await player.voice_client.disconnect()
     vc_mock.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_extractor_skips_lavalink_cascade_immediately_when_no_node() -> None:
+    import wavelink
+
+    from src.cogs.music._query_utils import _SEARCH_CACHE
+
+    _SEARCH_CACHE.clear()
+    saavn_track = Track(
+        title="Kesariya",
+        author="Arijit Singh",
+        url="https://www.jiosaavn.com/song/kesariya",
+        stream_url="https://aac.saavncdn.com/test.mp4",
+        duration=268,
+    )
+    search_mock = AsyncMock(side_effect=wavelink.InvalidNodeException("No nodes connected"))
+
+    with (
+        patch("wavelink.Playable.search", new=search_mock),
+        patch.object(NativeExtractor, "_resolve_canonical_query", new=AsyncMock(return_value="kesariya")),
+        patch.object(NativeExtractor, "_extract_jiosaavn", new=AsyncMock(return_value=saavn_track)),
+    ):
+        trk = await NativeExtractor.extract("kesariya", requester="Tester")
+
+    assert trk is not None
+    assert trk.stream_url == "https://aac.saavncdn.com/test.mp4"
+    # Should bail on the very first InvalidNodeException instead of hammering all 6 sources
+    assert search_mock.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_sentinel_and_music_agent_suppress_false_dm_when_direct_dave_ready() -> None:
+    from src.cogs.music._agent import MusicAgent
+    from src.core.lavalink import LavalinkUnavailable
+    from src.sentinel.agent import KyroSentinel
+    from src.sentinel.models import IncidentSeverity
+
+    bot = MagicMock()
+    bot.is_ready.return_value = True
+    bot.get_cog.return_value = None
+    bot.db = None
+
+    agent = MusicAgent(bot, MagicMock())
+    with (
+        patch("wavelink.Pool.get_node", side_effect=Exception("empty")),
+        patch("src.cogs.music._direct_voice.is_direct_engine_available", return_value=True),
+    ):
+        ok, msg = await agent.audio_engine_status()
+    assert ok is True
+    assert "Direct DAVE Engine ready" in msg
+
+    sentinel = KyroSentinel(bot)
+    sentinel._dispatch_developer_alert = AsyncMock()
+    sentinel.heal_lavalink = AsyncMock(side_effect=LavalinkUnavailable("No reachable Lavalink node available."))
+
+    with patch("src.cogs.music._direct_voice.is_direct_engine_available", return_value=True):
+        await sentinel._trigger_lavalink_reconnect(reason="No node found in Wavelink Pool")
+
+    inc = sentinel.incidents[-1]
+    assert inc.resolved is True
+    assert inc.severity == IncidentSeverity.WARNING
+    assert inc.title == "Lavalink Standby (Direct DAVE Active)"
+    sentinel._dispatch_developer_alert.assert_not_awaited()
+
+    # If Direct DAVE Engine is also missing, alert MUST fire as CRITICAL + unresolved
+    with patch("src.cogs.music._direct_voice.is_direct_engine_available", return_value=False):
+        await sentinel._trigger_lavalink_reconnect(reason="No node found in Wavelink Pool")
+
+    crit_inc = sentinel.incidents[-1]
+    assert crit_inc.resolved is False
+    assert crit_inc.severity == IncidentSeverity.CRITICAL
+    assert crit_inc.title == "Lavalink Node Unreachable"
+

@@ -959,6 +959,8 @@ class GuildPlayer:
                     if p:
                         track._playable = p
                         return p
+            except wavelink.InvalidNodeException:
+                break
             except Exception as e:
                 logger.debug(f"Resolve cascade notice ({src}) for '{q_str}': {e}")
 
@@ -1256,68 +1258,72 @@ class GuildPlayer:
                     logger.info(f"Guild {self.guild.id}: Running multi-source unblocked recovery for '{curr.title}'...")
 
                     # Try unblocked non-YouTube catalogs directly first (no YouTube re-loop!)
-                    for src_label, src_prefix in (
-                        ("Deezer", "dzsearch"),
-                        ("SoundCloud", wavelink.TrackSource.SoundCloud),
-                        ("Spotify", "spsearch"),
-                    ):
-                        try:
-                            alt_res = await asyncio.wait_for(
-                                wavelink.Playable.search(query_target, source=src_prefix),
-                                timeout=4.5,
-                            )
-                            if alt_res:
-                                alt_cands = alt_res if isinstance(alt_res, list) else alt_res.tracks
-                                top_alt = pick_best_playable(list(alt_cands), query_target, is_music_catalog=(src_label != "SoundCloud"))
-                                if top_alt and self.voice_client and getattr(self.voice_client, "connected", False):
-                                    rec_trk = Track(
-                                        title=getattr(top_alt, "title", None) or curr.title,
-                                        author=getattr(top_alt, "author", None) or curr.author,
-                                        url=getattr(top_alt, "uri", None) or curr.url,
-                                        stream_url="",
-                                        duration=int((getattr(top_alt, "length", 0) or 0) / 1000),
-                                        thumbnail=getattr(top_alt, "artwork", None) or curr.thumbnail,
-                                        requester=curr.requester,
-                                        requester_id=curr.requester_id,
-                                        is_autoplay=curr.is_autoplay,
-                                        query=curr.query,
-                                    )
-                                    rec_trk._playable = top_alt
-                                    rec_trk._load_failed_retried = True
-                                    self.current = rec_trk
-                                    await self.send_now_playing_card(rec_trk, message_to_edit=self.controller_message)
-                                    await asyncio.wait_for(
-                                        self.voice_client.play(top_alt, volume=int(self.volume * 100), paused=False),
-                                        timeout=LAVALINK_PLAY_TIMEOUT,
-                                    )
-                                    logger.info(f"Guild {self.guild.id}: Recovered '{curr.title}' via {src_label}.")
-                                    return
-                        except Exception as alt_err:
-                            logger.debug(f"Guild {self.guild.id}: {src_label} recovery notice: {alt_err}")
+                    # Try multi-source Lavalink recovery when connected to a Wavelink node
+                    if not isinstance(self.voice_client, DirectVoiceAdapter):
+                        for src_label, src_prefix in (
+                            ("Deezer", "dzsearch"),
+                            ("SoundCloud", wavelink.TrackSource.SoundCloud),
+                            ("Spotify", "spsearch"),
+                        ):
+                            try:
+                                alt_res = await asyncio.wait_for(
+                                    wavelink.Playable.search(query_target, source=src_prefix),
+                                    timeout=4.5,
+                                )
+                                if alt_res:
+                                    alt_cands = alt_res if isinstance(alt_res, list) else alt_res.tracks
+                                    top_alt = pick_best_playable(list(alt_cands), query_target, is_music_catalog=(src_label != "SoundCloud"))
+                                    if top_alt and self.voice_client and getattr(self.voice_client, "connected", False):
+                                        rec_trk = Track(
+                                            title=getattr(top_alt, "title", None) or curr.title,
+                                            author=getattr(top_alt, "author", None) or curr.author,
+                                            url=getattr(top_alt, "uri", None) or curr.url,
+                                            stream_url="",
+                                            duration=int((getattr(top_alt, "length", 0) or 0) / 1000),
+                                            thumbnail=getattr(top_alt, "artwork", None) or curr.thumbnail,
+                                            requester=curr.requester,
+                                            requester_id=curr.requester_id,
+                                            is_autoplay=curr.is_autoplay,
+                                            query=curr.query,
+                                        )
+                                        rec_trk._playable = top_alt
+                                        rec_trk._load_failed_retried = True
+                                        self.current = rec_trk
+                                        await self.send_now_playing_card(rec_trk, message_to_edit=self.controller_message)
+                                        await asyncio.wait_for(
+                                            self.voice_client.play(top_alt, volume=int(self.volume * 100), paused=False),
+                                            timeout=LAVALINK_PLAY_TIMEOUT,
+                                        )
+                                        logger.info(f"Guild {self.guild.id}: Recovered '{curr.title}' via {src_label}.")
+                                        return
+                            except wavelink.InvalidNodeException:
+                                break
+                            except Exception as alt_err:
+                                logger.debug(f"Guild {self.guild.id}: {src_label} recovery notice: {alt_err}")
 
-                    # Fallback to direct JioSaavn Akamai CDN stream (Playable.search(stream_url) only!)
-                    fallback_trk = await asyncio.wait_for(
-                        NativeExtractor._extract_jiosaavn(query_target, requester=curr.requester, is_autoplay=curr.is_autoplay),
-                        timeout=4.5,
-                    )
-                    if fallback_trk and fallback_trk.stream_url and self.voice_client and getattr(self.voice_client, "connected", False):
-                        try:
-                            saavn_res = await asyncio.wait_for(wavelink.Playable.search(fallback_trk.stream_url), timeout=4.5)
-                            p = (saavn_res[0] if isinstance(saavn_res, list) else saavn_res.tracks[0]) if saavn_res else None
-                        except Exception:
-                            p = None
-                        if p:
-                            fallback_trk._playable = p
-                            fallback_trk._load_failed_retried = True
-                            fallback_trk.requester_id = curr.requester_id
-                            self.current = fallback_trk
-                            await self.send_now_playing_card(fallback_trk, message_to_edit=self.controller_message)
-                            await asyncio.wait_for(
-                                self.voice_client.play(p, volume=int(self.volume * 100), paused=False),
-                                timeout=LAVALINK_PLAY_TIMEOUT,
-                            )
-                            logger.info(f"Guild {self.guild.id}: Recovered '{curr.title}' via JioSaavn stream.")
-                            return
+                        # Fallback to direct JioSaavn Akamai CDN stream on Lavalink
+                        fallback_trk = await asyncio.wait_for(
+                            NativeExtractor._extract_jiosaavn(query_target, requester=curr.requester, is_autoplay=curr.is_autoplay),
+                            timeout=4.5,
+                        )
+                        if fallback_trk and fallback_trk.stream_url and self.voice_client and getattr(self.voice_client, "connected", False):
+                            try:
+                                saavn_res = await asyncio.wait_for(wavelink.Playable.search(fallback_trk.stream_url), timeout=4.5)
+                                p = (saavn_res[0] if isinstance(saavn_res, list) else saavn_res.tracks[0]) if saavn_res else None
+                            except Exception:
+                                p = None
+                            if p:
+                                fallback_trk._playable = p
+                                fallback_trk._load_failed_retried = True
+                                fallback_trk.requester_id = curr.requester_id
+                                self.current = fallback_trk
+                                await self.send_now_playing_card(fallback_trk, message_to_edit=self.controller_message)
+                                await asyncio.wait_for(
+                                    self.voice_client.play(p, volume=int(self.volume * 100), paused=False),
+                                    timeout=LAVALINK_PLAY_TIMEOUT,
+                                )
+                                logger.info(f"Guild {self.guild.id}: Recovered '{curr.title}' via JioSaavn stream.")
+                                return
 
                     # Final failsafe: cool down faulty node and try native direct stream extraction if on VC
                     if self.voice_client and getattr(self.voice_client, "node", None):

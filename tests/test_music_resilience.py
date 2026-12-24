@@ -301,3 +301,131 @@ async def test_sentinel_and_music_agent_suppress_false_dm_when_direct_dave_ready
     assert crit_inc.severity == IncidentSeverity.CRITICAL
     assert crit_inc.title == "Lavalink Node Unreachable"
 
+
+@pytest.mark.asyncio
+async def test_native_extractor_parallel_fallback_beats_slow_source() -> None:
+    import asyncio
+    import time
+
+    from src.cogs.music._query_utils import _SEARCH_CACHE
+
+    _SEARCH_CACHE.clear()
+    fast_track = _fake_playable("Tum Hi Ho", "Arijit Singh", "https://www.deezer.com/track/42")
+
+    async def fake_search(query_str: str, *, source=None, node=None):
+        if source == ll.wavelink.TrackSource.YouTubeMusic:
+            return []
+        if source == "dzsearch":
+            await asyncio.sleep(0.02)
+            return [fast_track]
+        # Other fallback sources hang longer than test budget
+        await asyncio.sleep(2.5)
+        return []
+
+    t0 = time.monotonic()
+    with (
+        patch("wavelink.Playable.search", new=AsyncMock(side_effect=fake_search)),
+        patch.object(NativeExtractor, "_resolve_canonical_query", new=AsyncMock(return_value="Tum Hi Ho")),
+    ):
+        trk = await NativeExtractor.extract("Tum Hi Ho", requester="Tester")
+    elapsed = time.monotonic() - t0
+
+    assert trk is not None
+    assert trk.title == "Tum Hi Ho"
+    assert trk._playable is fast_track
+    # Parallel race must return immediately and cancel slow sources instead of waiting 2.5s+
+    assert elapsed < 1.0
+
+
+@pytest.mark.asyncio
+async def test_lavalink_skips_redundant_ws_check_after_parallel_score() -> None:
+    ll._node_cooldowns.clear()
+    fake_cands = [
+        ("http://node-a.local:2333", "pw1"),
+        ("http://node-b.local:2333", "pw2"),
+    ]
+
+    async def fake_score(uri: str, _pw: str, timeout: float = 8.0):
+        if "node-a" in uri:
+            return True, 200, 100.0, "ready"
+        return True, 120, 400.0, "ready"
+
+    async def fake_pool_connect(nodes, client=None):
+        nodes[0]._status = SimpleNamespace(name="CONNECTED")
+
+    fake_node = MagicMock()
+    fake_node.uri = "http://node-a.local:2333"
+    fake_node.status = ll.wavelink.NodeStatus.CONNECTED
+    ws_check_mock = AsyncMock(return_value=(True, "ok"))
+
+    with (
+        patch.object(ll, "candidates", return_value=fake_cands),
+        patch.object(ll, "_score_node_capabilities", side_effect=fake_score),
+        patch.object(ll, "check_websocket", new=ws_check_mock),
+        patch.object(ll, "create_lavalink_node", return_value=fake_node),
+        patch.object(ll.wavelink.Pool, "connect", new=AsyncMock(side_effect=fake_pool_connect)),
+        patch.object(ll, "probe_node", new=AsyncMock(return_value=True)),
+    ):
+        chosen = await ll.connect_lavalink_node(allow_discovery=False)
+
+    assert chosen is fake_node
+    ws_check_mock.assert_not_awaited()
+    ll._node_cooldowns.clear()
+
+
+@pytest.mark.asyncio
+async def test_execute_play_does_not_block_on_analytics_db_write() -> None:
+    import asyncio
+
+    from src.cogs.music._commands.play import execute_play
+
+    events: list[str] = []
+    db_gate = asyncio.Event()
+
+    async def slow_record_play(**_kwargs):
+        events.append("analytics_start")
+        await db_gate.wait()
+        events.append("analytics_done")
+
+    async def fast_play_track(track, message_to_edit=None):
+        events.append("play_track_called")
+        db_gate.set()
+        return True
+
+    fake_track = Track(title="Fast Song", author="Artist", url="https://ex/fast", duration=180)
+    fake_player = MagicMock()
+    fake_player.is_connected = True
+    fake_player.is_playing = False
+    fake_player.is_paused = False
+    fake_player.voice_client = MagicMock(channel=SimpleNamespace(id=10))
+    fake_player.play_track = AsyncMock(side_effect=fast_play_track)
+    fake_player.cancel_empty_vc_timer = MagicMock()
+
+    cog = MagicMock()
+    cog.bot.get_cog.return_value = None
+    cog.controller.get_or_create_player.return_value = fake_player
+    cog.analytics.record_play = AsyncMock(side_effect=slow_record_play)
+
+    vc_ch = SimpleNamespace(id=10)
+    author = MagicMock(spec=discord.Member)
+    author.id = 123
+    author.display_name = "Tester"
+    author.voice = SimpleNamespace(channel=vc_ch)
+    fake_player.voice_client.channel = vc_ch
+
+    ctx = MagicMock()
+    ctx.interaction = None
+    ctx.guild = MagicMock(id=456)
+    ctx.guild.me = MagicMock(voice=SimpleNamespace(channel=vc_ch))
+    ctx.author = author
+    ctx.channel = MagicMock()
+    ctx.typing = MagicMock(return_value=asyncio.sleep(0))
+
+    with (
+        patch("src.cogs.music._commands.play.send_container_response", new=AsyncMock(return_value=MagicMock())),
+        patch("src.cogs.music._commands.play.NativeExtractor.extract", new=AsyncMock(return_value=fake_track)),
+    ):
+        await execute_play(cog, ctx, "Fast Song")
+
+    assert "play_track_called" in events
+    fake_player.play_track.assert_awaited_once()

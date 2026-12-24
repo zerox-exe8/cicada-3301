@@ -129,8 +129,62 @@ async def _extract_ytdlp_info(query_or_url: str, *, timeout: float = 5.5) -> Opt
     return None
 
 
+async def _race_ytdlp_and_saavn(
+    ydl_target: Optional[str],
+    saavn_query: str,
+    *,
+    requester: str,
+) -> tuple[Optional[dict[str, Any]], Optional[Track]]:
+    """Race yt-dlp and JioSaavn concurrently; return first valid result and cancel the other."""
+    from src.cogs.music._extractor import NativeExtractor
+
+    saavn_task = asyncio.create_task(
+        NativeExtractor._extract_jiosaavn(saavn_query, requester=requester, is_autoplay=False)
+    )
+    ydl_task = asyncio.create_task(_extract_ytdlp_info(ydl_target)) if ydl_target else None
+    pending: set[asyncio.Task[Any]] = {t for t in (ydl_task, saavn_task) if t is not None}
+    try:
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            if ydl_task is not None and ydl_task in done:
+                try:
+                    ydl_info = ydl_task.result()
+                except Exception:
+                    ydl_info = None
+                if ydl_info and ydl_info.get("url"):
+                    return ydl_info, None
+            if saavn_task in done:
+                try:
+                    saavn_trk = saavn_task.result()
+                except Exception:
+                    saavn_trk = None
+                if saavn_trk and saavn_trk.stream_url:
+                    return None, saavn_trk
+    finally:
+        for p_task in pending:
+            p_task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+    return None, None
+
+
+def _dedupe_stream_candidates(track: Track) -> list[str]:
+    """Build deduplicated non-DRM search/URL candidates for direct fallback extraction."""
+    seen: set[str] = set()
+    candidates: list[str] = []
+    for raw in (track.url, track.query, f"{track.title} {track.author}".strip()):
+        cand = (raw or "").strip()
+        if not cand or cand.lower() in seen:
+            continue
+        if any(sp in cand.lower() for sp in ("spotify.com/", "music.apple.com/", "deezer.com/")):
+            continue
+        seen.add(cand.lower())
+        candidates.append(cand)
+    return candidates
+
+
 async def extract_direct_track(query: str, *, requester: str = "DJ / AutoPlay") -> Optional[Track]:
-    """Resolve a playable Track completely without Lavalink via yt-dlp -> JioSaavn -> Audius."""
+    """Resolve a playable Track completely without Lavalink via parallel yt-dlp + JioSaavn -> Audius."""
     clean_q = (query or "").strip()
     if not clean_q:
         return None
@@ -142,8 +196,8 @@ async def extract_direct_track(query: str, *, requester: str = "DJ / AutoPlay") 
         if sp_title:
             lookup_q = sp_title
 
-    ydl_info = await _extract_ytdlp_info(lookup_q)
-    if ydl_info and ydl_info.get("url"):
+    ydl_info, saavn_trk = await _race_ytdlp_and_saavn(lookup_q, lookup_q, requester=requester)
+    if ydl_info:
         return Track(
             title=str(ydl_info.get("title") or lookup_q),
             author=str(ydl_info.get("uploader") or ydl_info.get("artist") or "Artist"),
@@ -154,10 +208,7 @@ async def extract_direct_track(query: str, *, requester: str = "DJ / AutoPlay") 
             requester=requester,
             query=clean_q,
         )
-
-    from src.cogs.music._extractor import NativeExtractor
-    saavn_trk = await NativeExtractor._extract_jiosaavn(lookup_q, requester=requester, is_autoplay=False)
-    if saavn_trk and saavn_trk.stream_url:
+    if saavn_trk:
         saavn_trk.query = clean_q
         return saavn_trk
 
@@ -182,21 +233,26 @@ async def resolve_direct_stream_url(track: Track) -> Optional[str]:
     if track.stream_url and track.stream_url.startswith(("http://", "https://")):
         return track.stream_url
 
-    candidates = [track.url, track.query, f"{track.title} {track.author}".strip()]
-    for cand in candidates:
-        if not cand or any(sp in cand.lower() for sp in ("spotify.com/", "music.apple.com/", "deezer.com/")):
-            continue
+    candidates = _dedupe_stream_candidates(track)
+    search_q = track.query or f"{track.title} {track.author}".strip()
+
+    ydl_info, saavn_trk = await _race_ytdlp_and_saavn(
+        candidates[0] if candidates else None,
+        search_q,
+        requester=track.requester,
+    )
+    if ydl_info:
+        track.stream_url = str(ydl_info["url"])
+        return track.stream_url
+    if saavn_trk:
+        track.stream_url = saavn_trk.stream_url
+        return track.stream_url
+
+    for cand in candidates[1:]:
         info = await _extract_ytdlp_info(cand)
         if info and info.get("url"):
             track.stream_url = str(info["url"])
             return track.stream_url
-
-    search_q = track.query or f"{track.title} {track.author}".strip()
-    from src.cogs.music._extractor import NativeExtractor
-    saavn_trk = await NativeExtractor._extract_jiosaavn(search_q, requester=track.requester, is_autoplay=False)
-    if saavn_trk and saavn_trk.stream_url:
-        track.stream_url = saavn_trk.stream_url
-        return track.stream_url
 
     audius = await _fetch_audius_stream(search_q)
     if audius and audius.get("stream_url"):

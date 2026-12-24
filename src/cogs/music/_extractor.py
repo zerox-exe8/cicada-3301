@@ -305,9 +305,11 @@ class NativeExtractor:
         url_override = orig_platform_url or orig_yt_url
 
         # Multi-Source Cascade (all major global & regional catalogs before falling back):
-        # 1. YouTube Music -> 2. Deezer (120M+ studio, 0 YouTube 403) -> 3. YouTube -> 4. SoundCloud -> 5. Spotify/Apple -> 6. Raw query
-        source_cascade: list[tuple[str, Any, bool, str]] = [
-            (cleaned_query, wavelink.TrackSource.YouTubeMusic, True, "Artist"),
+        # 1. Try YouTube Music first (fastest primary & preserves immediate InvalidNodeException bail-out).
+        # 2. If primary misses, race Deezer / YouTube / SoundCloud / Spotify / Apple / raw query in parallel
+        #    so one slow or unsupported plugin never stalls playback for 15-25s.
+        primary_src = (cleaned_query, wavelink.TrackSource.YouTubeMusic, True, "Artist")
+        fallback_sources: list[tuple[str, Any, bool, str]] = [
             (cleaned_query, "dzsearch", True, "Artist"),
             (cleaned_query, wavelink.TrackSource.YouTube, True, "Artist"),
             (cleaned_query, wavelink.TrackSource.SoundCloud, False, "SoundCloud Artist"),
@@ -315,30 +317,73 @@ class NativeExtractor:
             (cleaned_query, "amsearch", True, "Artist"),
         ]
         if search_target.lower() != cleaned_query.lower():
-            source_cascade.append((search_target, wavelink.TrackSource.YouTube, False, "Artist"))
+            fallback_sources.append((search_target, wavelink.TrackSource.YouTube, False, "Artist"))
 
         lavalink_offline = False
-        for q_str, src, is_cat, fb_artist in source_cascade:
-            try:
-                trk = await cls._search_lavalink_source(
-                    q_str,
-                    src,
-                    requester=requester,
-                    is_autoplay=is_autoplay,
-                    raw_q=raw_q,
-                    url_override=url_override,
-                    thumb_override=orig_yt_thumb,
-                    fallback_artist=fb_artist,
-                    is_music_catalog=is_cat,
-                    timeout=4.0,
+        try:
+            primary_trk = await cls._search_lavalink_source(
+                primary_src[0],
+                primary_src[1],
+                requester=requester,
+                is_autoplay=is_autoplay,
+                raw_q=raw_q,
+                url_override=url_override,
+                thumb_override=orig_yt_thumb,
+                fallback_artist=primary_src[3],
+                is_music_catalog=primary_src[2],
+                timeout=3.5,
+            )
+            if primary_trk:
+                _set_search_cache(cache_key, (now, primary_trk))
+                return primary_trk
+        except wavelink.InvalidNodeException:
+            lavalink_offline = True
+            logger.debug("No connected Lavalink node; skipping remaining Lavalink search sources.")
+
+        if not lavalink_offline and fallback_sources:
+            race_tasks = [
+                asyncio.create_task(
+                    cls._search_lavalink_source(
+                        q_str,
+                        src,
+                        requester=requester,
+                        is_autoplay=is_autoplay,
+                        raw_q=raw_q,
+                        url_override=url_override,
+                        thumb_override=orig_yt_thumb,
+                        fallback_artist=fb_artist,
+                        is_music_catalog=is_cat,
+                        timeout=3.5,
+                    )
                 )
-            except wavelink.InvalidNodeException:
-                lavalink_offline = True
-                logger.debug("No connected Lavalink node; skipping remaining Lavalink search sources.")
-                break
-            if trk:
-                _set_search_cache(cache_key, (now, trk))
-                return trk
+                for q_str, src, is_cat, fb_artist in fallback_sources
+            ]
+            pending: set[asyncio.Task[Optional[Track]]] = set(race_tasks)
+            try:
+                while pending:
+                    done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                    winner: Optional[Track] = None
+                    for t in done:
+                        try:
+                            res = t.result()
+                        except wavelink.InvalidNodeException:
+                            lavalink_offline = True
+                            continue
+                        except Exception as race_err:
+                            logger.debug(f"Parallel fallback search notice: {race_err}")
+                            continue
+                        if res is not None and winner is None:
+                            winner = res
+                    if winner is not None:
+                        _set_search_cache(cache_key, (now, winner))
+                        return winner
+                    if lavalink_offline:
+                        break
+            finally:
+                for p_task in pending:
+                    p_task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
 
         # Final Emergency Fallback: JioSaavn (non-YouTube URLs) or direct yt-dlp info (rare/all-node failure)
         if not orig_yt_url:

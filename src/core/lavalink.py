@@ -647,18 +647,20 @@ async def connect_lavalink_node(
     )
     failures: list[str] = []
     tried: set[str] = set()
+    ws_verified: set[str] = set()
 
     async def _try(uri: str, password: str) -> Optional[wavelink.Node]:
         if uri in tried:
             return None
         tried.add(uri)
 
-        ws_ok, ws_reason = await check_websocket(uri, password)
-        if not ws_ok:
-            mark_node_unhealthy(uri)
-            failures.append(f"{uri} -> {ws_reason}")
-            logger.warning(f"Lavalink node {uri} unusable: {ws_reason}")
-            return None
+        if uri not in ws_verified:
+            ws_ok, ws_reason = await check_websocket(uri, password)
+            if not ws_ok:
+                mark_node_unhealthy(uri)
+                failures.append(f"{uri} -> {ws_reason}")
+                logger.warning(f"Lavalink node {uri} unusable: {ws_reason}")
+                return None
 
         node = create_lavalink_node(
             uri,
@@ -674,10 +676,10 @@ async def connect_lavalink_node(
         except Exception as e:
             reason = err_text(e)
         else:
-            for _ in range(10):
+            for _ in range(50):
                 if node.status == wavelink.NodeStatus.CONNECTED:
                     break
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.1)
 
             if node.status == wavelink.NodeStatus.CONNECTED:
                 if await probe_node(node):
@@ -714,6 +716,7 @@ async def connect_lavalink_node(
         for pair, res in zip(healthy_first, probe_results):
             if isinstance(res, tuple) and res[0]:
                 _, sc, ms, _ = res
+                ws_verified.add(pair[0])
                 scored_alive.append((sc, ms, pair))
             else:
                 reason = res[3] if isinstance(res, tuple) else err_text(res) if isinstance(res, BaseException) else "probe failed"

@@ -312,20 +312,22 @@ class GuildPlayer:
                 except Exception as e:
                     logger.debug(f"Node retrieval notice: {e}")
 
+                just_connected_node = False
                 if not node or node.status != wavelink.NodeStatus.CONNECTED:
                     logger.info("Wavelink node disconnected or missing. Re-establishing connection...")
                     try:
                         await close_pool_nodes()
                         node = await connect_lavalink_node(self.bot)
+                        just_connected_node = node is not None
                     except Exception as e:
                         logger.error(f"On-demand Lavalink node connect error: {err_text(e)}")
 
                 # ── Node REST + Session health probe ──
                 # Even when `node.status == CONNECTED`, a node restart or idle timeout
                 # invalidates its `session_id` (`/v4/sessions/{id}/players` returns 404).
-                # Verify live REST + session health before creating a player on a dead session.
-                if node is not None:
-                    if not await self._probe_lavalink_node(node):
+                # Skip when connect_lavalink_node() just verified the node seconds ago.
+                if node is not None and not just_connected_node:
+                    if not await self._probe_lavalink_node(node, timeout=2.0):
                         logger.warning(
                             f"Guild {self.guild.id}: Lavalink REST/session unhealthy, "
                             "re-establishing the node before connecting."
@@ -935,34 +937,81 @@ class GuildPlayer:
             return pick_best_playable(cands, q_str, is_music_catalog=is_catalog)
 
         search_target = pure_title or clean_title or full_query
-        catalog_chain: list[tuple[str, Any, bool]] = []
+        lavalink_offline = False
+
+        # Try YouTube Music first (fastest primary catalog)
         if full_query:
-            catalog_chain.append((full_query, wavelink.TrackSource.YouTubeMusic, True))
-        if search_target:
-            catalog_chain.extend([
+            try:
+                results = await asyncio.wait_for(
+                    wavelink.Playable.search(full_query, source=wavelink.TrackSource.YouTubeMusic),
+                    timeout=3.5,
+                )
+                if results:
+                    cands = results if isinstance(results, list) else results.tracks
+                    p = _pick_best(list(cands), full_query, is_catalog=True)
+                    if p:
+                        track._playable = p
+                        return p
+            except wavelink.InvalidNodeException:
+                lavalink_offline = True
+            except Exception as e:
+                logger.debug(f"Resolve primary notice (YouTubeMusic) for '{full_query}': {e}")
+
+        # Race remaining catalogs in parallel so one slow source never stalls playback
+        if not lavalink_offline and search_target:
+            fallback_catalogs: list[tuple[str, Any, bool]] = [
                 (search_target, "dzsearch", True),
                 (search_target, wavelink.TrackSource.YouTube, True),
                 (search_target, wavelink.TrackSource.SoundCloud, False),
                 (search_target, "spsearch", True),
                 (search_target, "amsearch", True),
-            ])
+            ]
 
-        for q_str, src, is_cat in catalog_chain:
+            async def _try_catalog(q_str: str, src: Any, is_cat: bool) -> Optional[wavelink.Playable]:
+                try:
+                    res = await asyncio.wait_for(
+                        wavelink.Playable.search(q_str, source=src),
+                        timeout=3.5,
+                    )
+                    if res:
+                        cands = res if isinstance(res, list) else res.tracks
+                        return _pick_best(list(cands), q_str, is_catalog=is_cat)
+                except wavelink.InvalidNodeException:
+                    raise
+                except Exception as e:
+                    logger.debug(f"Resolve cascade notice ({src}) for '{q_str}': {e}")
+                return None
+
+            race_tasks = [
+                asyncio.create_task(_try_catalog(q_str, src, is_cat))
+                for q_str, src, is_cat in fallback_catalogs
+            ]
+            pending: set[asyncio.Task[Optional[wavelink.Playable]]] = set(race_tasks)
             try:
-                results = await asyncio.wait_for(
-                    wavelink.Playable.search(q_str, source=src),
-                    timeout=4.5,
-                )
-                if results:
-                    cands = results if isinstance(results, list) else results.tracks
-                    p = _pick_best(list(cands), q_str, is_catalog=is_cat)
-                    if p:
-                        track._playable = p
-                        return p
-            except wavelink.InvalidNodeException:
-                break
-            except Exception as e:
-                logger.debug(f"Resolve cascade notice ({src}) for '{q_str}': {e}")
+                while pending:
+                    done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                    winner_p: Optional[wavelink.Playable] = None
+                    for t in done:
+                        try:
+                            cand_p = t.result()
+                        except wavelink.InvalidNodeException:
+                            lavalink_offline = True
+                            continue
+                        except Exception as race_err:
+                            logger.debug(f"Resolve race notice: {race_err}")
+                            continue
+                        if cand_p is not None and winner_p is None:
+                            winner_p = cand_p
+                    if winner_p is not None:
+                        track._playable = winner_p
+                        return winner_p
+                    if lavalink_offline:
+                        break
+            finally:
+                for p_task in pending:
+                    p_task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
 
         # ── Final Direct Stream Fallback: JioSaavn Akamai CDN Stream ──
         try:

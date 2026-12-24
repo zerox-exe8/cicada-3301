@@ -9,7 +9,7 @@ import discord
 from discord.ext import commands
 
 from src.cogs.music._direct_voice import extract_direct_track
-from src.cogs.music._extractor import NativeExtractor, is_playlist_url, pick_best_playable
+from src.cogs.music._extractor import NativeExtractor, is_playlist_url
 from src.cogs.music._models import Track
 from src.utils.containers import KyroContainer, edit_container_response, send_container_response
 from src.utils.tasks import create_tracked_task
@@ -441,7 +441,7 @@ async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] =
         # Case A: Direct URL (YouTube, SoundCloud, Direct HTTP Streams, Playlists) -> Resolve via Lavalink directly
         if is_direct_url:
             try:
-                results = await asyncio.wait_for(wavelink.Playable.search(lookup_target), timeout=6.0)
+                results = await asyncio.wait_for(wavelink.Playable.search(lookup_target), timeout=4.5)
                 if isinstance(results, wavelink.Playlist) and results.tracks:
                     pl = results
                     was_idle = not player.is_playing
@@ -541,57 +541,22 @@ async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] =
             except Exception as e:
                 logger.debug(f"Direct URL search notice: {e}")
 
-        # Case B: NativeExtractor (Multi-Source: YouTubeMusic -> Deezer -> YouTube -> SoundCloud -> Spotify/Apple -> JioSaavn)
+        # Case B: NativeExtractor (Multi-Source: YouTubeMusic -> parallel Deezer/YouTube/SoundCloud/Spotify/Apple -> JioSaavn)
         if not track:
             try:
                 track = await asyncio.wait_for(
                     NativeExtractor.extract(lookup_target, requester=ctx.author.display_name),
-                    timeout=18.0,
+                    timeout=12.0,
                 )
             except Exception as e:
                 logger.debug(f"NativeExtractor search notice: {e}")
 
-        # Case C: Direct Lavalink Catalog Fallbacks if NativeExtractor returned None
-        if not track and not is_direct_url:
-            for fb_source, fb_artist, is_cat in (
-                (wavelink.TrackSource.YouTube, "Artist", False),
-                ("dzsearch", "Artist", True),
-                (wavelink.TrackSource.SoundCloud, "SoundCloud Artist", False),
-                ("spsearch", "Artist", True),
-            ):
-                try:
-                    results = await asyncio.wait_for(
-                        wavelink.Playable.search(lookup_target, source=fb_source),
-                        timeout=4.5,
-                    )
-                    if results and not isinstance(results, wavelink.Playlist):
-                        cands = results if isinstance(results, list) else getattr(results, "tracks", [results])
-                        top_p = pick_best_playable(list(cands), lookup_target, is_music_catalog=is_cat)
-                        if top_p:
-                            track = Track(
-                                title=getattr(top_p, "title", None) or "Unknown Track",
-                                author=getattr(top_p, "author", None) or fb_artist,
-                                url=getattr(top_p, "uri", None) or query,
-                                stream_url="",
-                                duration=int((getattr(top_p, "length", 0) or 0) / 1000),
-                                thumbnail=getattr(top_p, "artwork", None),
-                                requester=ctx.author.display_name,
-                                requester_id=ctx.author.id,
-                                query=query,
-                            )
-                            track._playable = top_p
-                            break
-                except wavelink.InvalidNodeException:
-                    break
-                except Exception as e:
-                    logger.debug(f"Fallback search notice ({fb_source}): {e}")
-
-        # Case D: Node-Free Direct Failsafe (yt-dlp + JioSaavn + Audius) if all external nodes failed
+        # Case C: Node-Free Direct Failsafe (parallel yt-dlp + JioSaavn -> Audius) if all external nodes failed
         if not track:
             try:
                 track = await asyncio.wait_for(
                     extract_direct_track(lookup_target, requester=ctx.author.display_name),
-                    timeout=15.0,
+                    timeout=10.0,
                 )
                 if track:
                     track.requester_id = ctx.author.id
@@ -644,17 +609,20 @@ async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] =
             track.query = query
         track.requester_id = ctx.author.id
 
-        # Record analytics if available
+        # Record analytics in background so remote DB latency never delays audio start
         if hasattr(cog, "analytics") and cog.analytics:
             _q = query.strip()
             _src = "spotify_url" if "spotify" in _q else ("youtube_url" if "youtu" in _q else "search")
             try:
-                await cog.analytics.record_play(
-                    user_id=ctx.author.id,
-                    guild_id=ctx.guild.id if ctx.guild else None,
-                    track_title=track.title,
-                    artist=track.author,
-                    source=_src,
+                create_tracked_task(
+                    cog.analytics.record_play(
+                        user_id=ctx.author.id,
+                        guild_id=ctx.guild.id if ctx.guild else None,
+                        track_title=track.title,
+                        artist=track.author,
+                        source=_src,
+                    ),
+                    name="music_analytics_record",
                 )
             except Exception as analytics_err:
                 logger.debug(f"Analytics record notice: {analytics_err}")

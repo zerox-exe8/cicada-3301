@@ -429,3 +429,59 @@ async def test_execute_play_does_not_block_on_analytics_db_write() -> None:
 
     assert "play_track_called" in events
     fake_player.play_track.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_lavalink_race_fastest_nodes_does_not_wait_for_dead_node() -> None:
+    import asyncio
+    import time
+
+    async def fake_score(uri: str, _pw: str, timeout: float = 4.5):
+        if "fast" in uri:
+            await asyncio.sleep(0.02)
+            return True, 240, 20.0, "ready"
+        # Dead/slow node hangs far past the grace window
+        await asyncio.sleep(2.5)
+        return False, 0, 9999.0, "timeout"
+
+    t0 = time.monotonic()
+    with patch.object(ll, "_score_node_capabilities", side_effect=fake_score):
+        alive, _ = await ll._race_fastest_nodes(
+            [("http://dead.local:2333", "pw"), ("http://fast.local:2333", "pw")],
+            timeout=4.0,
+            grace_seconds=0.1,
+        )
+    elapsed = time.monotonic() - t0
+
+    assert len(alive) == 1
+    assert alive[0][2][0] == "http://fast.local:2333"
+    assert elapsed < 1.0
+
+
+@pytest.mark.asyncio
+async def test_probe_node_ttl_cache_avoids_redundant_rest_calls() -> None:
+    ll._node_probe_ok_until.clear()
+    fake_resp = MagicMock()
+    fake_resp.status = 200
+    fake_resp.read = AsyncMock(return_value=b"")
+    fake_resp.__aenter__ = AsyncMock(return_value=fake_resp)
+    fake_resp.__aexit__ = AsyncMock(return_value=False)
+
+    fake_session = MagicMock()
+    fake_session.closed = False
+    fake_session.get = MagicMock(return_value=fake_resp)
+
+    fake_node = MagicMock()
+    fake_node.uri = "http://cached-node.local:2333"
+    fake_node.session_id = "sess1"
+    fake_node._session = fake_session
+    fake_node.headers = {}
+
+    assert await ll.probe_node(fake_node) is True
+    assert await ll.probe_node(fake_node) is True
+    # Second call within TTL must use cache (1 network call total)
+    assert fake_session.get.call_count == 1
+    # force_fresh bypasses cache
+    assert await ll.probe_node(fake_node, force_fresh=True) is True
+    assert fake_session.get.call_count == 2
+    ll._node_probe_ok_until.clear()

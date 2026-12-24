@@ -113,21 +113,36 @@ def is_session_expired_404(exc: BaseException) -> bool:
 BUILTIN_LAVALINK_FALLBACKS: list[tuple[str, str]] = []
 
 # Per-node temporary cooldown after connection/REST failures so rapid failover jumps
-# straight to healthy fallback URIs instead of hammering a dead primary node.
+# straight to healthy fallback URIs instead of hammering dead nodes on every ?play.
 _node_cooldowns: dict[str, float] = {}
-_NODE_COOLDOWN_SECONDS: float = 90.0
+_NODE_COOLDOWN_SECONDS: float = 600.0
+
+# Remember the last verified fast node (for auto-discover / reconnect fast path)
+_last_working_node: Optional[tuple[str, str]] = None
+
+# Short TTL cache for probe_node(node_obj) so connect_voice() doesn't pay an extra
+# remote REST round-trip before every single voice join.
+_node_probe_ok_until: dict[str, float] = {}
+_NODE_PROBE_CACHE_TTL: float = 25.0
 
 
 def mark_node_unhealthy(uri: str, cooldown_seconds: float = _NODE_COOLDOWN_SECONDS) -> None:
     """Place a failing Lavalink URI into temporary cooldown so failover rotates away from it."""
     if uri:
-        _node_cooldowns[uri.rstrip("/")] = time.monotonic() + cooldown_seconds
+        clean = uri.rstrip("/")
+        _node_cooldowns[clean] = time.monotonic() + cooldown_seconds
+        _node_probe_ok_until.pop(clean, None)
+        global _last_working_node
+        if _last_working_node and _last_working_node[0].rstrip("/") == clean:
+            _last_working_node = None
 
 
 def clear_node_cooldown(uri: str) -> None:
     """Clear cooldown once a Lavalink URI connects cleanly."""
     if uri:
-        _node_cooldowns.pop(uri.rstrip("/"), None)
+        clean = uri.rstrip("/")
+        _node_cooldowns.pop(clean, None)
+        _node_probe_ok_until[clean] = time.monotonic() + _NODE_PROBE_CACHE_TTL
 
 
 def is_node_in_cooldown(uri: str) -> bool:
@@ -319,29 +334,81 @@ async def fetch_public_nodes(limit: int = 30) -> list[tuple[str, str]]:
     return nodes[:limit]
 
 
-async def discover_working_node(timeout: float = 20.0) -> Optional[tuple[str, str]]:
-    """
-    Find the highest-scoring public Lavalink node that actually works right now.
+async def _race_fastest_nodes(
+    node_pairs: list[tuple[str, str]],
+    *,
+    timeout: float = 4.5,
+    grace_seconds: float = 0.5,
+) -> tuple[list[tuple[int, float, tuple[str, str]]], list[tuple[tuple[str, str], str]]]:
+    """Probe nodes in parallel and stop waiting once fast healthy nodes respond.
 
-    Every candidate is probed in parallel, so the whole scan costs about as much
-    as the slowest single probe instead of the sum of all of them.
+    Avoids blocking for the full timeout on dead/slow nodes (previously `asyncio.gather`
+    stalled until the slowest 8s dead node timed out before connecting to a 1.8s winner).
+    """
+    if not node_pairs:
+        return [], []
+
+    task_map: dict[asyncio.Task[Any], tuple[str, str]] = {
+        asyncio.create_task(_score_node_capabilities(u, pw, timeout=timeout)): (u, pw)
+        for u, pw in node_pairs
+    }
+    pending: set[asyncio.Task[Any]] = set(task_map.keys())
+    alive: list[tuple[int, float, tuple[str, str]]] = []
+    failed: list[tuple[tuple[str, str], str]] = []
+    stop_at: Optional[float] = None
+
+    try:
+        while pending:
+            wait_budget: Optional[float] = None
+            if stop_at is not None:
+                wait_budget = max(0.0, stop_at - time.monotonic())
+                if wait_budget <= 0.0:
+                    break
+            done, pending = await asyncio.wait(
+                pending,
+                timeout=wait_budget,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                break
+            for t in done:
+                pair = task_map[t]
+                try:
+                    res = t.result()
+                except Exception as exc:
+                    failed.append((pair, err_text(exc)))
+                    continue
+                if isinstance(res, tuple) and res[0]:
+                    alive.append((res[1], res[2], pair))
+                    if stop_at is None:
+                        # Short grace window so a slightly slower higher-scoring node can still win
+                        stop_at = time.monotonic() + grace_seconds
+                else:
+                    reason = res[3] if isinstance(res, tuple) else "probe failed"
+                    failed.append((pair, reason))
+    finally:
+        for p_task in pending:
+            p_task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    alive.sort(key=lambda item: (-item[0], item[1]))
+    return alive, failed
+
+
+async def discover_working_node(timeout: float = 4.5) -> Optional[tuple[str, str]]:
+    """
+    Find the fastest, highest-scoring public Lavalink node that actually works right now.
+
+    Stops waiting shortly after the first healthy node answers instead of stalling
+    on dead/overloaded entries in the directory.
     """
     nodes = await fetch_public_nodes()
     if not nodes:
         return None
 
-    results = await asyncio.gather(
-        *[_score_node_capabilities(uri, pw, timeout=min(timeout, 8.5)) for uri, pw in nodes],
-        return_exceptions=True,
-    )
-
-    alive: list[tuple[int, float, tuple[str, str]]] = []
-    for pair, res in zip(nodes, results):
-        if isinstance(res, tuple) and res[0]:
-            alive.append((res[1], res[2], pair))
-
+    alive, _ = await _race_fastest_nodes(nodes, timeout=min(timeout, 4.5), grace_seconds=0.6)
     if alive:
-        alive.sort(key=lambda item: (-item[0], item[1]))
         chosen_uri, chosen_pw = alive[0][2]
         logger.info(
             f"Discovered a working public Lavalink node: {chosen_uri} "
@@ -358,6 +425,7 @@ async def probe_node(
     password_or_timeout: Any = None,
     timeout: float = 6.0,
     user_id: str = "100000000000000001",
+    force_fresh: bool = False,
 ) -> bool:
     """
     Verify that a node's REST API actually answers.
@@ -365,6 +433,7 @@ async def probe_node(
     Accepts either an active ``wavelink.Node`` instance (or any object exposing
     ``uri`` and ``_session``), or a ``(uri, password)`` string pair.
     Returns True if the node is healthy and responsive, False otherwise.
+    Uses a short TTL cache for active node objects unless ``force_fresh=True``.
     """
     if isinstance(target, str):
         password = str(password_or_timeout) if password_or_timeout is not None else ""
@@ -378,10 +447,15 @@ async def probe_node(
     if session is None or getattr(session, "closed", False):
         return False
 
+    base_uri = str(getattr(target, "uri", "")).rstrip("/")
+    if not force_fresh and base_uri:
+        cached_until = _node_probe_ok_until.get(base_uri, 0.0)
+        if time.monotonic() < cached_until:
+            return True
+
     # Check active session validity when the node exposes a session_id.
     # Lavalink v4 `/v4/info` stays HTTP 200 even after a node restart or session expiry,
     # while `/v4/sessions/{id}/players` immediately reveals 404 Unknown Session.
-    base_uri = str(getattr(target, "uri", "")).rstrip("/")
     session_id = getattr(target, "session_id", None)
     has_live_session = isinstance(session_id, str) and bool(session_id.strip())
     uri = (
@@ -390,10 +464,6 @@ async def probe_node(
         else f"{base_uri}/v4/info"
     )
 
-    # `Node.headers` asserts that a client is attached, which is not the case for
-    # a node that never finished connecting. Fall back to an empty header set:
-    # the node then answers 401 instead of 200, which still proves the REST API
-    # is responsive.
     try:
         headers = target.headers
     except Exception:
@@ -407,8 +477,16 @@ async def probe_node(
             return resp.status < 500
 
     try:
-        return await asyncio.wait_for(_probe(), timeout=timeout)
+        ok = await asyncio.wait_for(_probe(), timeout=timeout)
+        if base_uri:
+            if ok:
+                _node_probe_ok_until[base_uri] = time.monotonic() + _NODE_PROBE_CACHE_TTL
+            else:
+                _node_probe_ok_until.pop(base_uri, None)
+        return ok
     except Exception:
+        if base_uri:
+            _node_probe_ok_until.pop(base_uri, None)
         return False
 
 
@@ -622,7 +700,8 @@ async def _score_node_capabilities(
         score += 10
     if "jiosaavn" in sources or "jiosaavn-plugin" in plugins:
         score += 5
-    score += max(0, 30 - int(latency_ms / 150.0))
+    # Strongly reward genuinely low-latency nodes so a 5s+ overloaded node never beats a <2s node
+    score += max(0, 60 - int(latency_ms / 100.0))
     return True, score, latency_ms, "ready"
 
 
@@ -682,8 +761,10 @@ async def connect_lavalink_node(
                 await asyncio.sleep(0.1)
 
             if node.status == wavelink.NodeStatus.CONNECTED:
-                if await probe_node(node):
+                if await probe_node(node, force_fresh=True):
                     clear_node_cooldown(uri)
+                    global _last_working_node
+                    _last_working_node = (uri, password)
                     logger.info(f"Connected to Lavalink node {uri}")
                     return node
                 reason = "REST API unresponsive"
@@ -697,6 +778,12 @@ async def connect_lavalink_node(
         return None
 
     cands = candidates()
+    if _last_working_node and not is_node_in_cooldown(_last_working_node[0]):
+        if all(_last_working_node[0] != u for u, _ in cands):
+            cands = [_last_working_node, *cands]
+        else:
+            cands = [_last_working_node, *[p for p in cands if p[0] != _last_working_node[0]]]
+
     if not cands and not (allow_discovery and Config.LAVALINK_AUTO_DISCOVER):
         logger.warning(
             "Lavalink credentials not configured (LAVALINK_URI / LAVALINK_PASSWORD unset) and "
@@ -704,26 +791,27 @@ async def connect_lavalink_node(
         )
         return None
 
-    healthy_first = [pair for pair in cands if not is_node_in_cooldown(pair[0])]
-    cooling_pass = [pair for pair in cands if is_node_in_cooldown(pair[0])]
+    # Fast path: try the previously verified working node immediately without re-scanning
+    if _last_working_node and not is_node_in_cooldown(_last_working_node[0]):
+        fast_node = await _try(*_last_working_node)
+        if fast_node is not None:
+            return fast_node
+
+    healthy_first = [pair for pair in cands if not is_node_in_cooldown(pair[0]) and pair[0] not in tried]
+    cooling_pass = [pair for pair in cands if is_node_in_cooldown(pair[0]) and pair[0] not in tried]
 
     if len(healthy_first) > 1:
-        probe_results = await asyncio.gather(
-            *[_score_node_capabilities(u, pw, timeout=8.0) for u, pw in healthy_first],
-            return_exceptions=True,
+        scored_alive, failed_probes = await _race_fastest_nodes(
+            healthy_first,
+            timeout=5.0,
+            grace_seconds=0.6,
         )
-        scored_alive: list[tuple[int, float, tuple[str, str]]] = []
-        for pair, res in zip(healthy_first, probe_results):
-            if isinstance(res, tuple) and res[0]:
-                _, sc, ms, _ = res
-                ws_verified.add(pair[0])
-                scored_alive.append((sc, ms, pair))
-            else:
-                reason = res[3] if isinstance(res, tuple) else err_text(res) if isinstance(res, BaseException) else "probe failed"
-                mark_node_unhealthy(pair[0])
-                failures.append(f"{pair[0]} -> {reason}")
-                logger.warning(f"Lavalink node {pair[0]} skipped during parallel preflight: {reason}")
-        scored_alive.sort(key=lambda item: (-item[0], item[1]))
+        for pair, reason in failed_probes:
+            mark_node_unhealthy(pair[0])
+            failures.append(f"{pair[0]} -> {reason}")
+            logger.warning(f"Lavalink node {pair[0]} skipped during parallel preflight: {reason}")
+        for _, _, pair in scored_alive:
+            ws_verified.add(pair[0])
         ordered_candidates = [item[2] for item in scored_alive] + cooling_pass
     else:
         ordered_candidates = healthy_first + cooling_pass

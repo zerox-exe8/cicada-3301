@@ -521,9 +521,9 @@ class KyroSentinel:
         # operation goes through the REST API, so the node is only really healthy
         # when the REST API answers too. Double-check with a 2-second debounce
         # so a single momentary network jitter never nukes the active music pool.
-        if not await probe_node(node):
+        if not await probe_node(node, force_fresh=True):
             await asyncio.sleep(2.0)
-            if not await probe_node(node):
+            if not await probe_node(node, force_fresh=True):
                 await self._trigger_lavalink_reconnect(
                     reason="Node reports CONNECTED but its REST API is unresponsive after retry"
                 )

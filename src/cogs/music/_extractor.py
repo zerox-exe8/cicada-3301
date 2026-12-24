@@ -304,20 +304,24 @@ class NativeExtractor:
         cleaned_query = parse_and_clean_query(search_target)
         url_override = orig_platform_url or orig_yt_url
 
-        # Multi-Source Cascade (all major global & regional catalogs before falling back):
-        # 1. Try YouTube Music first (fastest primary & preserves immediate InvalidNodeException bail-out).
-        # 2. If primary misses, race Deezer / YouTube / SoundCloud / Spotify / Apple / raw query in parallel
-        #    so one slow or unsupported plugin never stalls playback for 15-25s.
+        # Multi-Source Cascade (rate-limit-safe fast batches to avoid public node HTTP 429):
+        # 1. Try YouTube Music first (preserves immediate InvalidNodeException bail-out).
+        # 2. If primary misses, race fast unblocked batch (Deezer + SoundCloud, ~500-880ms).
+        # 3. Only if Batch 1 misses, race secondary batch (YouTube + Spotify + Apple / raw query).
         primary_src = (cleaned_query, wavelink.TrackSource.YouTubeMusic, True, "Artist")
-        fallback_sources: list[tuple[str, Any, bool, str]] = [
-            (cleaned_query, "dzsearch", True, "Artist"),
-            (cleaned_query, wavelink.TrackSource.YouTube, True, "Artist"),
-            (cleaned_query, wavelink.TrackSource.SoundCloud, False, "SoundCloud Artist"),
-            (cleaned_query, "spsearch", True, "Artist"),
-            (cleaned_query, "amsearch", True, "Artist"),
+        fallback_batches: list[list[tuple[str, Any, bool, str]]] = [
+            [
+                (cleaned_query, "dzsearch", True, "Artist"),
+                (cleaned_query, wavelink.TrackSource.SoundCloud, False, "SoundCloud Artist"),
+            ],
+            [
+                (cleaned_query, wavelink.TrackSource.YouTube, True, "Artist"),
+                (cleaned_query, "spsearch", True, "Artist"),
+                (cleaned_query, "amsearch", True, "Artist"),
+            ],
         ]
         if search_target.lower() != cleaned_query.lower():
-            fallback_sources.append((search_target, wavelink.TrackSource.YouTube, False, "Artist"))
+            fallback_batches[1].append((search_target, wavelink.TrackSource.YouTube, False, "Artist"))
 
         lavalink_offline = False
         try:
@@ -331,7 +335,7 @@ class NativeExtractor:
                 thumb_override=orig_yt_thumb,
                 fallback_artist=primary_src[3],
                 is_music_catalog=primary_src[2],
-                timeout=3.5,
+                timeout=3.0,
             )
             if primary_trk:
                 _set_search_cache(cache_key, (now, primary_trk))
@@ -340,7 +344,9 @@ class NativeExtractor:
             lavalink_offline = True
             logger.debug("No connected Lavalink node; skipping remaining Lavalink search sources.")
 
-        if not lavalink_offline and fallback_sources:
+        for batch in fallback_batches:
+            if lavalink_offline:
+                break
             race_tasks = [
                 asyncio.create_task(
                     cls._search_lavalink_source(
@@ -353,10 +359,10 @@ class NativeExtractor:
                         thumb_override=orig_yt_thumb,
                         fallback_artist=fb_artist,
                         is_music_catalog=is_cat,
-                        timeout=3.5,
+                        timeout=3.0,
                     )
                 )
-                for q_str, src, is_cat, fb_artist in fallback_sources
+                for q_str, src, is_cat, fb_artist in batch
             ]
             pending: set[asyncio.Task[Optional[Track]]] = set(race_tasks)
             try:
@@ -477,7 +483,7 @@ class NativeExtractor:
         }
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4)) as session:
                 # ── Step 1: Autocomplete Popularity Index (Always Official Releases First!) ──
                 auto_url = (
                     f"https://www.jiosaavn.com/api.php?"

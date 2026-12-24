@@ -957,21 +957,25 @@ class GuildPlayer:
             except Exception as e:
                 logger.debug(f"Resolve primary notice (YouTubeMusic) for '{full_query}': {e}")
 
-        # Race remaining catalogs in parallel so one slow source never stalls playback
+        # Rate-limit-safe fast batches to avoid triggering HTTP 429 on public Lavalink nodes
         if not lavalink_offline and search_target:
-            fallback_catalogs: list[tuple[str, Any, bool]] = [
-                (search_target, "dzsearch", True),
-                (search_target, wavelink.TrackSource.YouTube, True),
-                (search_target, wavelink.TrackSource.SoundCloud, False),
-                (search_target, "spsearch", True),
-                (search_target, "amsearch", True),
+            fallback_batches: list[list[tuple[str, Any, bool]]] = [
+                [
+                    (search_target, "dzsearch", True),
+                    (search_target, wavelink.TrackSource.SoundCloud, False),
+                ],
+                [
+                    (search_target, wavelink.TrackSource.YouTube, True),
+                    (search_target, "spsearch", True),
+                    (search_target, "amsearch", True),
+                ],
             ]
 
             async def _try_catalog(q_str: str, src: Any, is_cat: bool) -> Optional[wavelink.Playable]:
                 try:
                     res = await asyncio.wait_for(
                         wavelink.Playable.search(q_str, source=src),
-                        timeout=3.5,
+                        timeout=3.0,
                     )
                     if res:
                         cands = res if isinstance(res, list) else res.tracks
@@ -982,36 +986,39 @@ class GuildPlayer:
                     logger.debug(f"Resolve cascade notice ({src}) for '{q_str}': {e}")
                 return None
 
-            race_tasks = [
-                asyncio.create_task(_try_catalog(q_str, src, is_cat))
-                for q_str, src, is_cat in fallback_catalogs
-            ]
-            pending: set[asyncio.Task[Optional[wavelink.Playable]]] = set(race_tasks)
-            try:
-                while pending:
-                    done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-                    winner_p: Optional[wavelink.Playable] = None
-                    for t in done:
-                        try:
-                            cand_p = t.result()
-                        except wavelink.InvalidNodeException:
-                            lavalink_offline = True
-                            continue
-                        except Exception as race_err:
-                            logger.debug(f"Resolve race notice: {race_err}")
-                            continue
-                        if cand_p is not None and winner_p is None:
-                            winner_p = cand_p
-                    if winner_p is not None:
-                        track._playable = winner_p
-                        return winner_p
-                    if lavalink_offline:
-                        break
-            finally:
-                for p_task in pending:
-                    p_task.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
+            for batch in fallback_batches:
+                if lavalink_offline:
+                    break
+                race_tasks = [
+                    asyncio.create_task(_try_catalog(q_str, src, is_cat))
+                    for q_str, src, is_cat in batch
+                ]
+                pending: set[asyncio.Task[Optional[wavelink.Playable]]] = set(race_tasks)
+                try:
+                    while pending:
+                        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                        winner_p: Optional[wavelink.Playable] = None
+                        for t in done:
+                            try:
+                                cand_p = t.result()
+                            except wavelink.InvalidNodeException:
+                                lavalink_offline = True
+                                continue
+                            except Exception as race_err:
+                                logger.debug(f"Resolve race notice: {race_err}")
+                                continue
+                            if cand_p is not None and winner_p is None:
+                                winner_p = cand_p
+                        if winner_p is not None:
+                            track._playable = winner_p
+                            return winner_p
+                        if lavalink_offline:
+                            break
+                finally:
+                    for p_task in pending:
+                        p_task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
 
         # ── Final Direct Stream Fallback: JioSaavn Akamai CDN Stream ──
         try:

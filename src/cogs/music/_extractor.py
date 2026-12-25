@@ -222,38 +222,41 @@ class NativeExtractor:
             video_id = yt_match.group(1)
             orig_yt_url = f"https://www.youtube.com/watch?v={video_id}"
             orig_yt_thumb = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
-            for direct_q in (orig_yt_url, f"ytsearch:{video_id}"):
-                try:
-                    results = await asyncio.wait_for(wavelink.Playable.search(direct_q), timeout=4.5)
-                    if results:
-                        candidates = results if isinstance(results, list) else results.tracks
-                        top = candidates[0] if direct_q == orig_yt_url else next(
-                            (c for c in candidates if getattr(c, "identifier", None) == video_id or video_id in (c.uri or "")),
-                            None,
+            # Fetch title immediately via oEmbed in parallel with ytsearch:{video_id}
+            yt_title_task = asyncio.create_task(cls._fetch_youtube_title(orig_yt_url))
+            try:
+                results = await asyncio.wait_for(wavelink.Playable.search(f"ytsearch:{video_id}"), timeout=3.0)
+                if results:
+                    candidates = results if isinstance(results, list) else results.tracks
+                    top = next(
+                        (c for c in candidates if getattr(c, "identifier", None) == video_id or video_id in (c.uri or "")),
+                        None,
+                    )
+                    if top:
+                        yt_title_task.cancel()
+                        trk = Track(
+                            title=top.title or "Unknown Track",
+                            author=top.author or "Unknown Artist",
+                            url=orig_yt_url,
+                            stream_url="",
+                            duration=int((top.length or 0) / 1000),
+                            thumbnail=top.artwork or orig_yt_thumb,
+                            requester=requester,
+                            is_autoplay=is_autoplay,
+                            query=raw_q,
                         )
-                        if top:
-                            trk = Track(
-                                title=top.title or "Unknown Track",
-                                author=top.author or "Unknown Artist",
-                                url=orig_yt_url,
-                                stream_url="",
-                                duration=int((top.length or 0) / 1000),
-                                thumbnail=top.artwork or orig_yt_thumb,
-                                requester=requester,
-                                is_autoplay=is_autoplay,
-                                query=raw_q,
-                            )
-                            trk._playable = top
-                            _set_search_cache(cache_key, (now, trk))
-                            return trk
-                except Exception as e:
-                    logger.debug(f"Direct YouTube URL resolution notice ({direct_q}): {e}")
+                        trk._playable = top
+                        _set_search_cache(cache_key, (now, trk))
+                        return trk
+            except Exception as e:
+                logger.debug(f"Direct YouTube ID resolution notice ({video_id}): {e}")
 
             try:
-                yt_title = await asyncio.wait_for(cls._fetch_youtube_title(orig_yt_url), timeout=4.0)
+                yt_title = await asyncio.wait_for(yt_title_task, timeout=3.0)
                 if yt_title:
                     search_target = yt_title
             except Exception as e:
+                yt_title_task.cancel()
                 logger.debug(f"YouTube title fetch notice: {e}")
 
         # Spotify / Apple Music / Deezer URL Handling (LavaSrc direct first, then title bridge)
@@ -338,7 +341,7 @@ class NativeExtractor:
         async def _finish_with_saavn(trk: Track, *, lavalink_down: bool) -> Track:
             if not lavalink_down and trk.stream_url:
                 try:
-                    p_res = await asyncio.wait_for(wavelink.Playable.search(trk.stream_url), timeout=4.0)
+                    p_res = await asyncio.wait_for(wavelink.Playable.search(trk.stream_url), timeout=2.5)
                     if p_res:
                         trk._playable = p_res[0] if isinstance(p_res, list) else p_res.tracks[0]
                     else:

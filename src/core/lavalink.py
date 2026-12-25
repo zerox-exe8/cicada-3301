@@ -42,27 +42,27 @@ logger = logging.getLogger("Kyro.Lavalink")
 # Total request budget, TCP connect budget and socket-read budget for every
 # call made against the Lavalink REST API.
 LAVALINK_HTTP_TIMEOUT = aiohttp.ClientTimeout(
-    total=12.0,
-    connect=5.0,
-    sock_read=8.0,
+    total=6.0,
+    connect=3.0,
+    sock_read=4.5,
 )
 
 # Budget for a single player operation (skip / stop / move / close).
-LAVALINK_OP_TIMEOUT = 8.0
+LAVALINK_OP_TIMEOUT = 5.0
 
 # Budget for starting a track (play does a bit more work than skip).
-LAVALINK_PLAY_TIMEOUT = 12.0
+LAVALINK_PLAY_TIMEOUT = 6.0
 
 # Budget for the node websocket handshake (it shares the same session).
-LAVALINK_CONNECT_TIMEOUT = 10.0
+LAVALINK_CONNECT_TIMEOUT = 5.5
 
 # Budget for Discord Voice Gateway + DAVE MLS handshake (channel.connect).
-LAVALINK_VOICE_CONNECT_TIMEOUT = 12.0
+LAVALINK_VOICE_CONNECT_TIMEOUT = 7.0
 
 # Overall budget for resolving a playable (search cascade across several
 # strategies). Without this a single unresolvable track could keep the caller
 # waiting for well over a minute.
-LAVALINK_RESOLVE_TIMEOUT = 25.0
+LAVALINK_RESOLVE_TIMEOUT = 8.0
 
 
 class LavalinkUnavailable(RuntimeError):
@@ -297,7 +297,7 @@ async def fetch_public_nodes(limit: int = 30) -> list[tuple[str, str]]:
         return []
 
     try:
-        timeout_cfg = aiohttp.ClientTimeout(total=15.0, connect=8.0)
+        timeout_cfg = aiohttp.ClientTimeout(total=5.0, connect=3.0)
         async with aiohttp.ClientSession(timeout=timeout_cfg) as session:
             async with session.get(url) as resp:
                 if resp.status != 200:
@@ -755,7 +755,7 @@ async def connect_lavalink_node(
         except Exception as e:
             reason = err_text(e)
         else:
-            for _ in range(50):
+            for _ in range(25):
                 if node.status == wavelink.NodeStatus.CONNECTED:
                     break
                 await asyncio.sleep(0.1)

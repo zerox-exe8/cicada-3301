@@ -312,11 +312,19 @@ class Music(commands.Cog):
 
     @commands.Cog.listener()
     async def on_wavelink_node_closed(self, node: Any, disconnected: Any) -> None:
-        """Invoked when Lavalink node drops connection."""
+        """Invoked when Lavalink node drops connection; ignore stale closed nodes."""
         node_id = getattr(node, "identifier", "default")
         logger.warning(f"Lavalink node closed: {node_id}")
+        import wavelink
+        try:
+            active_node = wavelink.Pool.get_node()
+            if active_node is not node and active_node.status == wavelink.NodeStatus.CONNECTED:
+                logger.debug(f"Ignoring close event from stale node {node_id}; active node is healthy.")
+                return
+        except Exception as pool_err:
+            logger.debug(f"Pool active node check notice: {pool_err}")
         if hasattr(self, "agent") and self.agent:
-            create_tracked_task(self.agent.heal_node(force=True), name="music_heal_node")
+            create_tracked_task(self.agent.heal_node(force=False), name="music_heal_node")
 
     @commands.Cog.listener()
     async def on_wavelink_websocket_closed(self, payload: Any) -> None:

@@ -295,13 +295,12 @@ class GuildPlayer:
                 except Exception as e:
                     logger.debug(f"Voice cache purge notice: {e}")
 
-                # If Discord Gateway still has us recorded in a voice channel but we don't have a working
-                # active player, force a clean voice state reset so Discord emits fresh credentials on connect
+                # Force Discord Gateway to clear old session if registered in a channel
                 if self.guild.me and self.guild.me.voice and self.guild.me.voice.channel:
                     try:
                         self._disconnect_expected_until = time.monotonic() + 4.0
                         await self.guild.change_voice_state(channel=None)
-                        await asyncio.sleep(0.15)
+                        await asyncio.sleep(0.35)
                     except Exception as e:
                         logger.debug(f"Voice state reset notice: {e}")
 
@@ -402,11 +401,11 @@ class GuildPlayer:
                             try:
                                 self._disconnect_expected_until = time.monotonic() + 4.0
                                 await self.guild.change_voice_state(channel=None)
-                                await asyncio.sleep(0.15)
+                                await asyncio.sleep(0.35)
                             except Exception as e:
                                 logger.debug(f"Gateway voice clear notice: {e}")
 
-                        # After first failure, heal node only if unresponsive and pause 0.3s before second attempt
+                        # After first failure, heal node only if unresponsive and pause 0.2s before second attempt
                         if attempt == 0:
                             agent = getattr(self.bot, "_music_agent", None)
                             if agent is not None:
@@ -414,7 +413,7 @@ class GuildPlayer:
                                     await agent.heal_node(force=False)
                                 except Exception as heal_err:
                                     logger.error(f"Guild {self.guild.id}: Lavalink node heal failed: {heal_err}")
-                            await asyncio.sleep(0.3)
+                            await asyncio.sleep(0.2)
 
                 if last_error is not None:
                     logger.error(f"Guild {self.guild.id}: Wavelink connect error: {last_error}")
@@ -426,10 +425,21 @@ class GuildPlayer:
                             "Voice Gateway Connect Failure",
                             f"Failed connecting to channel {channel.name} ({channel.id}): "
                             f"{type(last_error).__name__}: {last_error}",
-                            action_taken="Purged stale voice client & gateway state (queue preserved)",
+                            action_taken="Attempting direct DAVE failsafe (queue preserved)",
                             resolved=True,
                             guild_id=self.guild.id,
                         )
+                    # Failsafe: if Lavalink voice handshake keeps failing, fall back to native DAVE voice
+                    try:
+                        self.voice_client = await connect_direct_voice(
+                            channel,
+                            bot=self.bot,
+                            guild_player=self,
+                            timeout=LAVALINK_VOICE_CONNECT_TIMEOUT,
+                        )
+                        return
+                    except Exception as direct_err:
+                        logger.error(f"Guild {self.guild.id}: Direct DAVE failsafe also failed: {direct_err}")
                     raise last_error
             finally:
                 self._is_connecting = False

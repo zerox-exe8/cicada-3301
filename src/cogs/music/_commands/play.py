@@ -53,11 +53,8 @@ async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] =
         except (discord.InteractionResponded, discord.HTTPException) as e:
             logger.debug(f"Interaction defer notice: {e}")
     elif not ctx.interaction:
-        # Trigger typing indicator immediately for prefix commands so user sees instant response
-        try:
-            create_tracked_task(ctx.typing(), name="cmd_play_typing")
-        except Exception as e:
-            logger.debug(f"Typing indicator notice: {e}")
+        # Typing indicator is an async context manager; don't pass it to create_tracked_task
+        pass
 
     if not ctx.guild or not isinstance(ctx.author, discord.Member) or not ctx.author.voice or not ctx.author.voice.channel:
         container = KyroContainer(accent_color=None)
@@ -447,7 +444,7 @@ async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] =
         # Case A: Direct URL (YouTube, SoundCloud, Direct HTTP Streams, Playlists) -> Resolve via Lavalink directly
         if is_direct_url:
             try:
-                results = await asyncio.wait_for(wavelink.Playable.search(lookup_target), timeout=4.5)
+                results = await asyncio.wait_for(wavelink.Playable.search(lookup_target), timeout=3.5)
                 if isinstance(results, wavelink.Playlist) and results.tracks:
                     pl = results
                     was_idle = not player.is_playing
@@ -547,13 +544,13 @@ async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] =
             except Exception as e:
                 logger.debug(f"Direct URL search notice: {e}")
 
-        # Case B: NativeExtractor (Multi-Source: YouTubeMusic -> parallel Deezer/YouTube/SoundCloud/Spotify/Apple -> JioSaavn)
+        # Case B: NativeExtractor (Multi-Source: YouTubeMusic + parallel JioSaavn -> dzsearch -> fallbacks)
         t_search_start = time.monotonic()
         if not track:
             try:
                 track = await asyncio.wait_for(
                     NativeExtractor.extract(lookup_target, requester=ctx.author.display_name),
-                    timeout=12.0,
+                    timeout=6.0,
                 )
             except Exception as e:
                 logger.debug(f"NativeExtractor search notice: {e}")
@@ -563,7 +560,7 @@ async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] =
             try:
                 track = await asyncio.wait_for(
                     extract_direct_track(lookup_target, requester=ctx.author.display_name),
-                    timeout=10.0,
+                    timeout=4.5,
                 )
                 if track:
                     track.requester_id = ctx.author.id

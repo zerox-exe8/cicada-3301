@@ -87,12 +87,13 @@ async def _fetch_audius_stream(query: str) -> Optional[dict[str, Any]]:
     return None
 
 
-async def _extract_ytdlp_info(query_or_url: str, *, timeout: float = 5.5) -> Optional[dict[str, Any]]:
+async def _extract_ytdlp_info(query_or_url: str, *, timeout: float = 3.5) -> Optional[dict[str, Any]]:
     """Extract metadata and direct audio stream URL via yt-dlp without downloading."""
     raw = (query_or_url or "").strip()
     if not raw:
         return None
-    targets = [raw] if raw.startswith(("http://", "https://")) else [f"ytsearch1:{raw}", f"scsearch1:{raw}"]
+    # Note: scsearch1 fails on yt-dlp 2025.9.26 with "No suitable extractor (Soundcloud)".
+    targets = [raw] if raw.startswith(("http://", "https://")) else [f"ytsearch1:{raw}"]
 
     opts = {
         "format": "bestaudio/best",
@@ -100,7 +101,7 @@ async def _extract_ytdlp_info(query_or_url: str, *, timeout: float = 5.5) -> Opt
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
-        "socket_timeout": 5,
+        "socket_timeout": 3,
         "ignoreerrors": True,
         "source_address": "0.0.0.0",
     }

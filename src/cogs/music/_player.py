@@ -873,6 +873,21 @@ class GuildPlayer:
         if playable:
             return playable
 
+        # Prevent a second 20-25s search cascade when execute_play already exhausted Lavalink
+        # (e.g., loadtracks(stream_url) timed out or hit HTTP 429).
+        if getattr(track, "_search_exhausted", False):
+            stream_url = track.stream_url or ""
+            if stream_url.startswith(("http://", "https://")):
+                try:
+                    results = await asyncio.wait_for(wavelink.Playable.search(stream_url), timeout=3.0)
+                    if results:
+                        p = results[0] if isinstance(results, list) else results.tracks[0]
+                        track._playable = p
+                        return p
+                except Exception as e:
+                    logger.debug(f"Single-shot exhausted stream_url resolve notice: {e}")
+            return None
+
         # ── Priority 1.5: Direct Stream URL Resolution (JioSaavn Akamai MP4/AAC / HTTP Stream) ──
         stream_url = track.stream_url or ""
         if stream_url.startswith(("http://", "https://")):

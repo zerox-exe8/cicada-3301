@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from typing import TYPE_CHECKING, Optional
 
 import discord
@@ -132,6 +133,11 @@ async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] =
             return
 
     import wavelink
+
+    t_cmd_start = time.monotonic()
+    t_connect_ms = 0
+    t_search_ms = 0
+    t_play_ms = 0
 
     # ── Step 0: Parallel Launch of Searching Card & Voice Connection ──
     search_container = KyroContainer(accent_color=None)
@@ -542,6 +548,7 @@ async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] =
                 logger.debug(f"Direct URL search notice: {e}")
 
         # Case B: NativeExtractor (Multi-Source: YouTubeMusic -> parallel Deezer/YouTube/SoundCloud/Spotify/Apple -> JioSaavn)
+        t_search_start = time.monotonic()
         if not track:
             try:
                 track = await asyncio.wait_for(
@@ -562,6 +569,7 @@ async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] =
                     track.requester_id = ctx.author.id
             except Exception as e:
                 logger.debug(f"Direct failsafe extract notice: {e}")
+        t_search_ms = int((time.monotonic() - t_search_start) * 1000)
 
         # If still no track found, edit the searching message to inform user
         if not track:
@@ -586,11 +594,13 @@ async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] =
 
         # Ensure voice connection is ready before starting playback
         if connect_task:
+            t_conn_wait = time.monotonic()
             try:
                 await connect_task
             except Exception as conn_e:
                 await _handle_voice_connect_error(conn_e)
                 return
+            t_connect_ms = int((time.monotonic() - t_conn_wait) * 1000)
 
         search_msg = None
         try:
@@ -632,7 +642,19 @@ async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] =
         if is_idle:
             player._was_paused_for_empty_vc = False
             player.current = None  # Clear any stale track reference
+            t_play_start = time.monotonic()
             await player.play_track(track, message_to_edit=search_msg)
+            t_play_ms = int((time.monotonic() - t_play_start) * 1000)
+            vc_obj = getattr(player, "voice_client", None)
+            node_obj = getattr(vc_obj, "node", None) if vc_obj else None
+            node_uri = getattr(node_obj, "uri", "none") if node_obj else "direct"
+            logger.info(
+                f"[PLAY-TRACE] guild={ctx.guild.id} q={query[:40]!r} "
+                f"search={t_search_ms}ms conn_wait={t_connect_ms}ms play_track={t_play_ms}ms "
+                f"total={int((time.monotonic() - t_cmd_start) * 1000)}ms "
+                f"node={node_uri} playable={bool(getattr(track, '_playable', None))} "
+                f"stream_url={bool(track.stream_url)}"
+            )
         else:
             await player.add_track(track)
             pos = len(player.queue)

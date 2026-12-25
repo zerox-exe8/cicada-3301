@@ -341,8 +341,13 @@ class NativeExtractor:
                     p_res = await asyncio.wait_for(wavelink.Playable.search(trk.stream_url), timeout=4.0)
                     if p_res:
                         trk._playable = p_res[0] if isinstance(p_res, list) else p_res.tracks[0]
+                    else:
+                        trk._search_exhausted = True
                 except Exception as p_err:
+                    trk._search_exhausted = True
                     logger.debug(f"Direct stream URL playable search notice: {p_err}")
+            elif lavalink_down:
+                trk._search_exhausted = True
             _set_search_cache(cache_key, (now, trk))
             return trk
 

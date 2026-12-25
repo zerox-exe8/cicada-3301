@@ -633,6 +633,32 @@ class GuildPlayer:
 
         # 2. Direct DAVE Failsafe Mode vs Lavalink Playable Resolution
         is_direct_mode = isinstance(self.voice_client, DirectVoiceAdapter)
+        if not is_direct_mode and not getattr(track, "_playable", None) and track.stream_url:
+            from src.core.lavalink import is_node_rate_limited
+            vc_node = getattr(self.voice_client, "node", None)
+            if vc_node is not None and is_node_rate_limited(vc_node):
+                target_ch = getattr(self.voice_client, "channel", None) or getattr(self.guild.me.voice, "channel", None)
+                if target_ch is not None:
+                    logger.warning(
+                        f"Guild {self.guild.id}: Active Lavalink node is HTTP 429 rate-limited; "
+                        "switching to Direct DAVE stream for instant playback."
+                    )
+                    self._disconnect_expected_until = time.monotonic() + 4.0
+                    try:
+                        await asyncio.wait_for(self.voice_client.disconnect(force=True), timeout=1.5)
+                    except Exception as disc_err:
+                        logger.debug(f"429 failover disconnect notice: {disc_err}")
+                    try:
+                        self.voice_client = await connect_direct_voice(
+                            target_ch,
+                            bot=self.bot,
+                            guild_player=self,
+                            timeout=LAVALINK_VOICE_CONNECT_TIMEOUT,
+                        )
+                        is_direct_mode = True
+                    except Exception as dir_err:
+                        logger.warning(f"Guild {self.guild.id}: Direct DAVE 429 failover failed: {dir_err}")
+
         if is_direct_mode:
             if not track.stream_url:
                 await resolve_direct_stream_url(track)

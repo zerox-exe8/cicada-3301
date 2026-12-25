@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Optional
 import discord
 from discord.ext import commands
 
-from src.cogs.music._direct_voice import extract_direct_track
+from src.cogs.music._direct_voice import DirectVoiceAdapter, extract_direct_track
 from src.cogs.music._extractor import NativeExtractor, is_playlist_url
 from src.cogs.music._models import Track
 from src.utils.containers import KyroContainer, edit_container_response, send_container_response
@@ -546,10 +546,15 @@ async def execute_play(cog: Music, ctx: commands.Context, query: Optional[str] =
 
         # Case B: NativeExtractor (Multi-Source: YouTubeMusic + parallel JioSaavn -> dzsearch -> fallbacks)
         t_search_start = time.monotonic()
+        is_direct_active = isinstance(getattr(player, "voice_client", None), DirectVoiceAdapter)
         if not track:
             try:
                 track = await asyncio.wait_for(
-                    NativeExtractor.extract(lookup_target, requester=ctx.author.display_name),
+                    NativeExtractor.extract(
+                        lookup_target,
+                        requester=ctx.author.display_name,
+                        skip_lavalink=is_direct_active,
+                    ),
                     timeout=6.0,
                 )
             except Exception as e:

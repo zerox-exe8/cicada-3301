@@ -530,3 +530,46 @@ async def test_native_extractor_jiosaavn_cuts_off_hung_lavalink_search() -> None
     assert trk.stream_url == "https://aac.saavncdn.com/kesariya_320.mp4"
     # Must cut off hung 5s Lavalink search right after grace window (~1.0s), NOT wait 5s-12s!
     assert elapsed < 1.6
+
+
+@pytest.mark.asyncio
+async def test_native_extractor_trips_429_circuit_breaker_and_returns_jiosaavn() -> None:
+    import wavelink
+
+    from src.cogs.music._query_utils import _SEARCH_CACHE
+
+    _SEARCH_CACHE.clear()
+    ll._node_rate_limited_until.clear()
+    ll._node_cooldowns.clear()
+
+    fake_node = SimpleNamespace(uri="http://rl-node.local:80")
+    saavn_track = Track(
+        title="Satranga",
+        author="Arijit Singh",
+        url="https://www.jiosaavn.com/song/satranga",
+        stream_url="https://aac.saavncdn.com/satranga_320.mp4",
+        duration=271,
+    )
+    search_mock = AsyncMock(side_effect=wavelink.NodeException(status=429))
+
+    with (
+        patch("wavelink.Pool.get_node", return_value=fake_node),
+        patch("wavelink.Playable.search", new=search_mock),
+        patch.object(NativeExtractor, "_resolve_canonical_query", new=AsyncMock(return_value="satranga")),
+        patch.object(NativeExtractor, "_extract_jiosaavn", new=AsyncMock(return_value=saavn_track)),
+    ):
+        trk1 = await NativeExtractor.extract("satranga", requester="Tester")
+        assert trk1 is not None
+        assert trk1.stream_url == "https://aac.saavncdn.com/satranga_320.mp4"
+        assert ll.is_node_rate_limited(fake_node) is True
+        first_calls = search_mock.await_count
+        assert first_calls == 1
+
+        # Second search while 429 cooldown is active must NOT touch Lavalink at all!
+        _SEARCH_CACHE.clear()
+        trk2 = await NativeExtractor.extract("satranga", requester="Tester")
+        assert trk2 is not None
+        assert search_mock.await_count == first_calls
+
+    ll._node_rate_limited_until.clear()
+    ll._node_cooldowns.clear()

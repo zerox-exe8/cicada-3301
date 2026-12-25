@@ -140,6 +140,19 @@ class NativeExtractor:
 
         if not query_str:
             return None
+        active_node = None
+        try:
+            from src.core.lavalink import is_node_rate_limited
+            active_node = wavelink.Pool.get_node()
+            if is_node_rate_limited(active_node):
+                raise wavelink.InvalidNodeException("Active Lavalink node is HTTP 429 rate-limited.")
+        except wavelink.InvalidNodeException as rl_err:
+            if "429" in str(rl_err):
+                raise
+            active_node = None
+        except Exception:
+            active_node = None
+
         try:
             results = await asyncio.wait_for(
                 wavelink.Playable.search(query_str, source=source),
@@ -147,6 +160,14 @@ class NativeExtractor:
             )
         except wavelink.InvalidNodeException:
             raise
+        except (wavelink.NodeException, wavelink.LavalinkException) as node_err:
+            if getattr(node_err, "status", None) == 429:
+                from src.core.lavalink import mark_node_rate_limited
+                mark_node_rate_limited(active_node, cooldown_seconds=60.0)
+                logger.warning(f"Lavalink node returned HTTP 429 during ({source}); tripping 60s cooldown.")
+                raise wavelink.InvalidNodeException("HTTP 429 rate-limited") from node_err
+            logger.debug(f"Lavalink search notice ({source}) for '{query_str}': {node_err}")
+            return None
         except Exception as e:
             logger.debug(f"Lavalink search notice ({source}) for '{query_str}': {e}")
             return None
@@ -184,6 +205,7 @@ class NativeExtractor:
         query: str,
         requester: str = "DJ / AutoPlay",
         is_autoplay: bool = False,
+        skip_lavalink: bool = False,
     ) -> Optional[Track]:
         """Extract a playable Track via multi-platform cascade (YouTubeMusic -> Deezer -> YouTube -> SoundCloud -> Spotify/Apple -> JioSaavn)."""
         raw_q = query.strip()
@@ -354,10 +376,28 @@ class NativeExtractor:
             _set_search_cache(cache_key, (now, trk))
             return trk
 
-        lavalink_offline = False
+        lavalink_offline = bool(skip_lavalink)
+        if not lavalink_offline:
+            try:
+                from src.core.lavalink import is_node_rate_limited
+                if is_node_rate_limited(wavelink.Pool.get_node()):
+                    lavalink_offline = True
+            except Exception as rl_check_err:
+                logger.debug(f"Rate-limit check notice: {rl_check_err}")
         saavn_ready_trk: Optional[Track] = None
         primary_missed_fast = False
         try:
+            if lavalink_offline:
+                # Direct mode or HTTP 429 cooldown: return JioSaavn immediately (~160-250ms)
+                if saavn_task is not None:
+                    try:
+                        saavn_ready_trk = await saavn_task
+                    except Exception as s_err:
+                        logger.debug(f"JioSaavn direct fast-path notice: {s_err}")
+                    if saavn_ready_trk and saavn_ready_trk.stream_url:
+                        return await _finish_with_saavn(saavn_ready_trk, lavalink_down=True)
+                return None
+
             primary_task = asyncio.create_task(
                 cls._search_lavalink_source(
                     primary_src[0],
@@ -369,7 +409,7 @@ class NativeExtractor:
                     thumb_override=orig_yt_thumb,
                     fallback_artist=primary_src[3],
                     is_music_catalog=primary_src[2],
-                    timeout=2.5,
+                    timeout=2.0,
                 )
             )
             pending_init: set[asyncio.Task[Any]] = {primary_task}
@@ -423,8 +463,8 @@ class NativeExtractor:
                             logger.debug(f"JioSaavn parallel search notice: {s_err}")
                             saavn_ready_trk = None
                         if saavn_ready_trk and saavn_ready_trk.stream_url:
-                            # Give primary Lavalink search a short grace to avoid extra loadtracks(stream_url)
-                            grace_deadline = time.monotonic() + 0.9
+                            # Short grace so fast Lavalink nodes attach _playable without extra HTTP hop
+                            grace_deadline = time.monotonic() + 0.5
             finally:
                 if not primary_task.done():
                     primary_task.cancel()

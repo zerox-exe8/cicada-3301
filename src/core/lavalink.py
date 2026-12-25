@@ -125,6 +125,31 @@ _last_working_node: Optional[tuple[str, str]] = None
 _node_probe_ok_until: dict[str, float] = {}
 _NODE_PROBE_CACHE_TTL: float = 25.0
 
+# Track HTTP 429 rate-limited nodes so NativeExtractor stops hammering them on every song
+_node_rate_limited_until: dict[str, float] = {}
+
+
+def mark_node_rate_limited(node_or_uri: Any, cooldown_seconds: float = 60.0) -> None:
+    """Temporarily mark a Lavalink node as HTTP 429 rate-limited."""
+    uri = node_or_uri if isinstance(node_or_uri, str) else getattr(node_or_uri, "uri", "")
+    if uri:
+        clean = str(uri).rstrip("/")
+        _node_rate_limited_until[clean] = time.monotonic() + cooldown_seconds
+        mark_node_unhealthy(clean, cooldown_seconds=cooldown_seconds)
+
+
+def is_node_rate_limited(node_or_uri: Any) -> bool:
+    """Return True if the Lavalink node is currently cooling down from HTTP 429."""
+    uri = node_or_uri if isinstance(node_or_uri, str) else getattr(node_or_uri, "uri", "")
+    if not uri:
+        return False
+    clean = str(uri).rstrip("/")
+    deadline = _node_rate_limited_until.get(clean, 0.0)
+    if deadline <= time.monotonic():
+        _node_rate_limited_until.pop(clean, None)
+        return False
+    return True
+
 
 def mark_node_unhealthy(uri: str, cooldown_seconds: float = _NODE_COOLDOWN_SECONDS) -> None:
     """Place a failing Lavalink URI into temporary cooldown so failover rotates away from it."""

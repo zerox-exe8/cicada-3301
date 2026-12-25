@@ -962,10 +962,10 @@ class GuildPlayer:
             fallback_batches: list[list[tuple[str, Any, bool]]] = [
                 [
                     (search_target, "dzsearch", True),
-                    (search_target, wavelink.TrackSource.SoundCloud, False),
                 ],
                 [
                     (search_target, wavelink.TrackSource.YouTube, True),
+                    (search_target, wavelink.TrackSource.SoundCloud, False),
                     (search_target, "spsearch", True),
                     (search_target, "amsearch", True),
                 ],

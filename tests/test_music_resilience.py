@@ -485,3 +485,48 @@ async def test_probe_node_ttl_cache_avoids_redundant_rest_calls() -> None:
     assert await ll.probe_node(fake_node, force_fresh=True) is True
     assert fake_session.get.call_count == 2
     ll._node_probe_ok_until.clear()
+
+
+@pytest.mark.asyncio
+async def test_native_extractor_jiosaavn_cuts_off_hung_lavalink_search() -> None:
+    import asyncio
+    import time
+
+    from src.cogs.music._query_utils import _SEARCH_CACHE
+
+    _SEARCH_CACHE.clear()
+    saavn_track = Track(
+        title="Kesariya",
+        author="Arijit Singh",
+        url="https://www.jiosaavn.com/song/kesariya",
+        stream_url="https://aac.saavncdn.com/kesariya_320.mp4",
+        duration=268,
+    )
+
+    async def slow_lavalink(query_str: str, *, source=None, node=None):
+        if source == ll.wavelink.TrackSource.YouTubeMusic:
+            await asyncio.sleep(5.0)
+            return []
+        # Stream URL resolution succeeds quickly
+        if str(query_str).startswith("http"):
+            return [_fake_playable("Kesariya", "Arijit Singh", str(query_str))]
+        await asyncio.sleep(5.0)
+        return []
+
+    async def fast_saavn(q: str, requester: str, is_autoplay: bool):
+        await asyncio.sleep(0.05)
+        return saavn_track
+
+    t0 = time.monotonic()
+    with (
+        patch("wavelink.Playable.search", new=AsyncMock(side_effect=slow_lavalink)),
+        patch.object(NativeExtractor, "_resolve_canonical_query", new=AsyncMock(return_value="kesariya")),
+        patch.object(NativeExtractor, "_extract_jiosaavn", new=AsyncMock(side_effect=fast_saavn)),
+    ):
+        trk = await NativeExtractor.extract("kesariya", requester="Tester")
+    elapsed = time.monotonic() - t0
+
+    assert trk is not None
+    assert trk.stream_url == "https://aac.saavncdn.com/kesariya_320.mp4"
+    # Must cut off hung 5s Lavalink search right after grace window (~1.0s), NOT wait 5s-12s!
+    assert elapsed < 1.6

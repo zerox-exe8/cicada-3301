@@ -304,18 +304,20 @@ class NativeExtractor:
         cleaned_query = parse_and_clean_query(search_target)
         url_override = orig_platform_url or orig_yt_url
 
-        # Multi-Source Cascade (rate-limit-safe fast batches to avoid public node HTTP 429):
-        # 1. Try YouTube Music first (preserves immediate InvalidNodeException bail-out).
-        # 2. If primary misses, race fast unblocked batch (Deezer + SoundCloud, ~500-880ms).
-        # 3. Only if Batch 1 misses, race secondary batch (YouTube + Spotify + Apple / raw query).
+        # Primary-vs-JioSaavn fast race (zero extra Lavalink load, immune to Lavalink 429/timeouts):
+        # - For non-YouTube URL queries, start single-call JioSaavn (~175-315ms, 320kbps MP4/AAC)
+        #   at t=0ms in parallel with the single primary Lavalink search (YouTubeMusic).
+        # - If YouTubeMusic succeeds quickly, return it immediately (and attach stream_url if ready).
+        # - If YouTubeMusic hangs past grace once JioSaavn is ready, or fails/429s, stop stalling
+        #   and fall back immediately without firing multi-source bursts that trigger HTTP 429.
         primary_src = (cleaned_query, wavelink.TrackSource.YouTubeMusic, True, "Artist")
         fallback_batches: list[list[tuple[str, Any, bool, str]]] = [
             [
                 (cleaned_query, "dzsearch", True, "Artist"),
-                (cleaned_query, wavelink.TrackSource.SoundCloud, False, "SoundCloud Artist"),
             ],
             [
                 (cleaned_query, wavelink.TrackSource.YouTube, True, "Artist"),
+                (cleaned_query, wavelink.TrackSource.SoundCloud, False, "SoundCloud Artist"),
                 (cleaned_query, "spsearch", True, "Artist"),
                 (cleaned_query, "amsearch", True, "Artist"),
             ],
@@ -323,94 +325,190 @@ class NativeExtractor:
         if search_target.lower() != cleaned_query.lower():
             fallback_batches[1].append((search_target, wavelink.TrackSource.YouTube, False, "Artist"))
 
-        lavalink_offline = False
-        try:
-            primary_trk = await cls._search_lavalink_source(
-                primary_src[0],
-                primary_src[1],
-                requester=requester,
-                is_autoplay=is_autoplay,
-                raw_q=raw_q,
-                url_override=url_override,
-                thumb_override=orig_yt_thumb,
-                fallback_artist=primary_src[3],
-                is_music_catalog=primary_src[2],
-                timeout=3.0,
-            )
-            if primary_trk:
-                _set_search_cache(cache_key, (now, primary_trk))
-                return primary_trk
-        except wavelink.InvalidNodeException:
-            lavalink_offline = True
-            logger.debug("No connected Lavalink node; skipping remaining Lavalink search sources.")
-
-        for batch in fallback_batches:
-            if lavalink_offline:
-                break
-            race_tasks = [
-                asyncio.create_task(
-                    cls._search_lavalink_source(
-                        q_str,
-                        src,
-                        requester=requester,
-                        is_autoplay=is_autoplay,
-                        raw_q=raw_q,
-                        url_override=url_override,
-                        thumb_override=orig_yt_thumb,
-                        fallback_artist=fb_artist,
-                        is_music_catalog=is_cat,
-                        timeout=3.0,
-                    )
-                )
-                for q_str, src, is_cat, fb_artist in batch
-            ]
-            pending: set[asyncio.Task[Optional[Track]]] = set(race_tasks)
-            try:
-                while pending:
-                    done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-                    winner: Optional[Track] = None
-                    for t in done:
-                        try:
-                            res = t.result()
-                        except wavelink.InvalidNodeException:
-                            lavalink_offline = True
-                            continue
-                        except Exception as race_err:
-                            logger.debug(f"Parallel fallback search notice: {race_err}")
-                            continue
-                        if res is not None and winner is None:
-                            winner = res
-                    if winner is not None:
-                        _set_search_cache(cache_key, (now, winner))
-                        return winner
-                    if lavalink_offline:
-                        break
-            finally:
-                for p_task in pending:
-                    p_task.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
-
-        # Final Emergency Fallback: JioSaavn (non-YouTube URLs) or direct yt-dlp info (rare/all-node failure)
-        if not orig_yt_url:
-            try:
-                saavn_q = search_target or cleaned_query or raw_q
-                saavn_trk = await asyncio.wait_for(
+        saavn_q = search_target or cleaned_query or raw_q
+        saavn_task: Optional[asyncio.Task[Optional[Track]]] = None
+        if not orig_yt_url and saavn_q:
+            saavn_task = asyncio.create_task(
+                asyncio.wait_for(
                     cls._extract_jiosaavn(saavn_q, requester=requester, is_autoplay=is_autoplay),
                     timeout=3.5,
                 )
-                if saavn_trk and saavn_trk.stream_url:
-                    if not lavalink_offline:
+            )
+
+        async def _finish_with_saavn(trk: Track, *, lavalink_down: bool) -> Track:
+            if not lavalink_down and trk.stream_url:
+                try:
+                    p_res = await asyncio.wait_for(wavelink.Playable.search(trk.stream_url), timeout=4.0)
+                    if p_res:
+                        trk._playable = p_res[0] if isinstance(p_res, list) else p_res.tracks[0]
+                except Exception as p_err:
+                    logger.debug(f"Direct stream URL playable search notice: {p_err}")
+            _set_search_cache(cache_key, (now, trk))
+            return trk
+
+        lavalink_offline = False
+        saavn_ready_trk: Optional[Track] = None
+        primary_missed_fast = False
+        try:
+            primary_task = asyncio.create_task(
+                cls._search_lavalink_source(
+                    primary_src[0],
+                    primary_src[1],
+                    requester=requester,
+                    is_autoplay=is_autoplay,
+                    raw_q=raw_q,
+                    url_override=url_override,
+                    thumb_override=orig_yt_thumb,
+                    fallback_artist=primary_src[3],
+                    is_music_catalog=primary_src[2],
+                    timeout=2.5,
+                )
+            )
+            pending_init: set[asyncio.Task[Any]] = {primary_task}
+            if saavn_task is not None:
+                pending_init.add(saavn_task)
+            grace_deadline: Optional[float] = None
+
+            try:
+                while pending_init:
+                    wait_to: Optional[float] = None
+                    if grace_deadline is not None:
+                        wait_to = max(0.0, grace_deadline - time.monotonic())
+                        if wait_to <= 0.0:
+                            break
+                    done_init, pending_init = await asyncio.wait(
+                        pending_init,
+                        timeout=wait_to,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done_init:
+                        break
+                    if primary_task in done_init:
                         try:
-                            p_res = await asyncio.wait_for(wavelink.Playable.search(saavn_trk.stream_url), timeout=3.5)
-                            if p_res:
-                                saavn_trk._playable = p_res[0] if isinstance(p_res, list) else p_res.tracks[0]
-                        except Exception as p_err:
-                            logger.debug(f"Direct stream URL playable search notice: {p_err}")
-                    _set_search_cache(cache_key, (now, saavn_trk))
-                    return saavn_trk
-            except Exception as e:
-                logger.debug(f"JioSaavn fallback search notice: {e}")
+                            primary_trk = primary_task.result()
+                        except wavelink.InvalidNodeException:
+                            lavalink_offline = True
+                            primary_trk = None
+                            logger.debug("No connected Lavalink node; skipping remaining Lavalink search sources.")
+                        except Exception as pri_err:
+                            primary_trk = None
+                            logger.debug(f"Primary search notice: {pri_err}")
+                        if primary_trk:
+                            if saavn_task is not None and saavn_task.done() and not saavn_task.cancelled():
+                                try:
+                                    s_done = saavn_task.result()
+                                    if s_done and s_done.stream_url and not primary_trk.stream_url:
+                                        primary_trk.stream_url = s_done.stream_url
+                                except Exception as saavn_res_err:
+                                    logger.debug(f"JioSaavn attach notice: {saavn_res_err}")
+                            _set_search_cache(cache_key, (now, primary_trk))
+                            return primary_trk
+                        # Primary finished empty/errored: don't keep waiting if JioSaavn already won
+                        primary_missed_fast = True
+                        if lavalink_offline or saavn_ready_trk is not None:
+                            break
+                        break
+                    if saavn_task is not None and saavn_task in done_init:
+                        try:
+                            saavn_ready_trk = saavn_task.result()
+                        except Exception as s_err:
+                            logger.debug(f"JioSaavn parallel search notice: {s_err}")
+                            saavn_ready_trk = None
+                        if saavn_ready_trk and saavn_ready_trk.stream_url:
+                            # Give primary Lavalink search a short grace to avoid extra loadtracks(stream_url)
+                            grace_deadline = time.monotonic() + 0.9
+            finally:
+                if not primary_task.done():
+                    primary_task.cancel()
+                    await asyncio.gather(primary_task, return_exceptions=True)
+
+            # If JioSaavn already finished while primary Lavalink search hung past grace,
+            # return immediately instead of hammering more slow/429 fallback searches.
+            if saavn_ready_trk is not None and saavn_ready_trk.stream_url and not primary_missed_fast:
+                return await _finish_with_saavn(saavn_ready_trk, lavalink_down=lavalink_offline)
+
+            # If primary missed cleanly (NOT InvalidNodeException), race Batch 1 (dzsearch) against JioSaavn.
+            # On healthy nodes dzsearch answers in ~450-610ms; if JioSaavn already finished or node 429s,
+            # fallback returns immediately without hitting 4 more failing sources.
+            if not lavalink_offline:
+                for batch in fallback_batches:
+                    if saavn_ready_trk is not None and saavn_ready_trk.stream_url and batch is fallback_batches[1]:
+                        return await _finish_with_saavn(saavn_ready_trk, lavalink_down=False)
+                    race_tasks: list[asyncio.Task[Any]] = [
+                        asyncio.create_task(
+                            cls._search_lavalink_source(
+                                q_str,
+                                src,
+                                requester=requester,
+                                is_autoplay=is_autoplay,
+                                raw_q=raw_q,
+                                url_override=url_override,
+                                thumb_override=orig_yt_thumb,
+                                fallback_artist=fb_artist,
+                                is_music_catalog=is_cat,
+                                timeout=2.5,
+                            )
+                        )
+                        for q_str, src, is_cat, fb_artist in batch
+                    ]
+                    pending: set[asyncio.Task[Any]] = set(race_tasks)
+                    if saavn_task is not None and not saavn_task.done():
+                        pending.add(saavn_task)
+                    try:
+                        while pending:
+                            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                            winner: Optional[Track] = None
+                            for t in done:
+                                if saavn_task is not None and t is saavn_task:
+                                    try:
+                                        saavn_ready_trk = t.result()
+                                    except Exception:
+                                        saavn_ready_trk = None
+                                    continue
+                                try:
+                                    res = t.result()
+                                except wavelink.InvalidNodeException:
+                                    lavalink_offline = True
+                                    continue
+                                except Exception as race_err:
+                                    logger.debug(f"Parallel fallback search notice: {race_err}")
+                                    continue
+                                if res is not None and winner is None:
+                                    winner = res
+                            if winner is not None:
+                                _set_search_cache(cache_key, (now, winner))
+                                return winner
+                            if lavalink_offline:
+                                break
+                            # If JioSaavn finished while the fallback returned empty/error, stop burning time
+                            if saavn_ready_trk is not None and saavn_ready_trk.stream_url and not any(
+                                t in pending for t in race_tasks
+                            ):
+                                return await _finish_with_saavn(saavn_ready_trk, lavalink_down=False)
+                    finally:
+                        for p_task in pending:
+                            if p_task is not saavn_task:
+                                p_task.cancel()
+                        to_gather = [p_task for p_task in pending if p_task is not saavn_task]
+                        if to_gather:
+                            await asyncio.gather(*to_gather, return_exceptions=True)
+
+                    if saavn_ready_trk is not None and saavn_ready_trk.stream_url:
+                        return await _finish_with_saavn(saavn_ready_trk, lavalink_down=lavalink_offline)
+
+            # Final Emergency Fallback: wait for in-flight JioSaavn task if still running
+            if saavn_ready_trk is None and saavn_task is not None:
+                try:
+                    saavn_ready_trk = await saavn_task
+                except Exception as e:
+                    logger.debug(f"JioSaavn fallback search notice: {e}")
+
+            if saavn_ready_trk and saavn_ready_trk.stream_url:
+                return await _finish_with_saavn(saavn_ready_trk, lavalink_down=lavalink_offline)
+        finally:
+            if saavn_task is not None and not saavn_task.done():
+                saavn_task.cancel()
+                await asyncio.gather(saavn_task, return_exceptions=True)
 
         return None
 
@@ -460,6 +558,22 @@ class NativeExtractor:
             is_autoplay=is_autoplay,
         )
 
+    _SAAVN_SESSION: Optional[aiohttp.ClientSession] = None
+    _SAAVN_SESSION_LOOP: Optional[asyncio.AbstractEventLoop] = None
+
+    @classmethod
+    def _get_saavn_session(cls) -> aiohttp.ClientSession:
+        """Return a reusable keep-alive aiohttp session for JioSaavn (avoids repeat TCP+TLS overhead)."""
+        loop = asyncio.get_running_loop()
+        if (
+            cls._SAAVN_SESSION is None
+            or cls._SAAVN_SESSION.closed
+            or cls._SAAVN_SESSION_LOOP is not loop
+        ):
+            cls._SAAVN_SESSION = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3.5))
+            cls._SAAVN_SESSION_LOOP = loop
+        return cls._SAAVN_SESSION
+
     @classmethod
     async def _extract_jiosaavn(
         cls,
@@ -467,7 +581,7 @@ class NativeExtractor:
         requester: str,
         is_autoplay: bool,
     ) -> Optional[Track]:
-        """Fetch and decrypt 320kbps stream URL from JioSaavn official catalog cascade."""
+        """Fetch and decrypt 320kbps stream URL from JioSaavn via single-call search first (~175-315ms)."""
         if not query:
             return None
 
@@ -481,100 +595,103 @@ class NativeExtractor:
             "Client-IP": "103.240.233.1",
             "Cookie": "geo=IN; cc=in; L=hindi%2Cenglish",
         }
+        has_user_keyword = any(kw in query.lower() for kw in UNWANTED_VERSION_KEYWORDS)
+        min_sc = 0.0 if has_user_keyword else 30.0
 
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4)) as session:
-                # ── Step 1: Autocomplete Popularity Index (Always Official Releases First!) ──
-                auto_url = (
-                    f"https://www.jiosaavn.com/api.php?"
-                    f"__call=autocomplete.get&_format=json&_marker=0&cc=in&includeMetaTags=1&query={encoded_q}"
-                )
-                async with session.get(auto_url, headers=headers, timeout=aiohttp.ClientTimeout(total=4)) as resp1:
-                    if resp1.status == 200:
-                        data1 = await resp1.json(content_type=None)
-                        songs1 = data1.get("songs", {}).get("data", [])
-                        if songs1:
-                            scored1 = []
-                            for idx, s in enumerate(songs1):
-                                s_dur = int(s.get("duration") or s.get("more_info", {}).get("duration") or 0)
-                                sc = score_candidate(s.get("title") or "", s.get("description") or "", query, duration=s_dur, rank=idx)
-                                scored1.append((sc, s))
+            session = cls._get_saavn_session()
 
-                            scored1.sort(key=lambda x: x[0], reverse=True)
-                            has_user_keyword = any(kw in query.lower() for kw in UNWANTED_VERSION_KEYWORDS)
+            # ── Step 1 (FASTEST): Single-call search.getResults (returns encrypted_media_url directly!) ──
+            search_url = (
+                f"https://www.jiosaavn.com/api.php?"
+                f"__call=search.getResults&_format=json&p=1&n=10&q={encoded_q}"
+                f"&_marker=0&api_version=4&ctx=web6dot0&cc=in"
+            )
+            async with session.get(search_url, headers=headers, timeout=aiohttp.ClientTimeout(total=3.0)) as s_resp:
+                if s_resp.status == 200:
+                    s_data = await s_resp.json(content_type=None)
+                    results = s_data.get("results", [])
+                    if results:
+                        scored_res = []
+                        for idx, song in enumerate(results):
+                            s_title = html.unescape(song.get("title") or song.get("song") or "")
+                            s_sub = html.unescape(song.get("subtitle") or "")
+                            m_info = song.get("more_info", {})
+                            dur = int(m_info.get("duration") or song.get("duration") or 0)
+                            sc = score_candidate(s_title, s_sub, query, duration=dur, rank=idx)
+                            scored_res.append((sc, song))
 
-                            min_sc = 0.0 if has_user_keyword else 30.0
-                            for sc, cand in scored1:
-                                if sc < min_sc:
-                                    continue
-                                pid = cand.get("id")
-                                if not pid:
-                                    continue
-                                det_url = (
-                                    f"https://www.jiosaavn.com/api.php?"
-                                    f"__call=song.getDetails&cc=in&_marker=0%3F_marker%3D0&_format=json&pids={pid}"
-                                )
-                                async with session.get(det_url, headers=headers, timeout=aiohttp.ClientTimeout(total=4)) as det_resp:
-                                    if det_resp.status == 200:
-                                        det_data = await det_resp.json(content_type=None)
-                                        sinfo = det_data.get(pid, {})
-                                        enc_url = sinfo.get("encrypted_media_url")
-                                        if enc_url:
-                                            has_320 = str(sinfo.get("320kbps", "")).lower() == "true"
-                                            dec_stream = cls._decrypt_saavn_url(enc_url, has_320kbps=has_320)
-                                            if dec_stream:
-                                                title = clean_track_title(sinfo.get("song") or cand.get("title") or query)
-                                                author = sinfo.get("primary_artists") or cand.get("description") or "Official Artist"
-                                                raw_image = sinfo.get("image") or cand.get("image") or ""
-                                                thumbnail = (
-                                                    raw_image.replace("150x150", "500x500").replace("50x50", "500x500")
-                                                    if raw_image
-                                                    else "https://cdn.discordapp.com/embed/avatars/0.png"
-                                                )
-                                                duration = int(sinfo.get("duration") or 0)
-                                                webpage = sinfo.get("perma_url") or cand.get("url") or "https://www.jiosaavn.com"
+                        scored_res.sort(key=lambda x: x[0], reverse=True)
+                        for sc, song in scored_res:
+                            if sc < min_sc:
+                                continue
+                            trk = cls._build_saavn_track(song, requester, is_autoplay, query)
+                            if trk:
+                                return trk
 
-                                                return Track(
-                                                    title=title,
-                                                    author=author,
-                                                    url=webpage,
-                                                    stream_url=dec_stream,
-                                                    duration=duration,
-                                                    thumbnail=thumbnail,
-                                                    requester=requester,
-                                                    is_autoplay=is_autoplay,
-                                                )
+            # ── Step 2 (Fallback): Autocomplete Popularity Index + song.getDetails ──
+            auto_url = (
+                f"https://www.jiosaavn.com/api.php?"
+                f"__call=autocomplete.get&_format=json&_marker=0&cc=in&includeMetaTags=1&query={encoded_q}"
+            )
+            async with session.get(auto_url, headers=headers, timeout=aiohttp.ClientTimeout(total=3.0)) as resp1:
+                if resp1.status == 200:
+                    data1 = await resp1.json(content_type=None)
+                    songs1 = data1.get("songs", {}).get("data", [])
+                    if songs1:
+                        scored1 = []
+                        for idx, s in enumerate(songs1):
+                            s_dur = int(s.get("duration") or s.get("more_info", {}).get("duration") or 0)
+                            sc = score_candidate(
+                                html.unescape(s.get("title") or ""),
+                                html.unescape(s.get("description") or ""),
+                                query,
+                                duration=s_dur,
+                                rank=idx,
+                            )
+                            scored1.append((sc, s))
 
-                # ── Step 2: Detailed Catalog Search (15 candidates with Indian geo) ──
-                search_url = (
-                    f"https://www.jiosaavn.com/api.php?"
-                    f"__call=search.getResults&_format=json&p=1&n=15&q={encoded_q}"
-                    f"&_marker=0&api_version=4&ctx=web6dot0&cc=in"
-                )
-                async with session.get(search_url, headers=headers, timeout=aiohttp.ClientTimeout(total=4)) as s_resp:
-                    if s_resp.status == 200:
-                        s_data = await s_resp.json(content_type=None)
-                        results = s_data.get("results", [])
-                        if results:
-                            scored_res = []
-                            for idx, song in enumerate(results):
-                                s_title = song.get("title") or song.get("song") or ""
-                                s_sub = song.get("subtitle") or ""
-                                m_info = song.get("more_info", {})
-                                dur = int(m_info.get("duration") or song.get("duration") or 0)
-                                sc = score_candidate(s_title, s_sub, query, duration=dur, rank=idx)
-                                scored_res.append((sc, song))
+                        scored1.sort(key=lambda x: x[0], reverse=True)
+                        for sc, cand in scored1:
+                            if sc < min_sc:
+                                continue
+                            pid = cand.get("id")
+                            if not pid:
+                                continue
+                            det_url = (
+                                f"https://www.jiosaavn.com/api.php?"
+                                f"__call=song.getDetails&cc=in&_marker=0%3F_marker%3D0&_format=json&pids={pid}"
+                            )
+                            async with session.get(det_url, headers=headers, timeout=aiohttp.ClientTimeout(total=3.0)) as det_resp:
+                                if det_resp.status == 200:
+                                    det_data = await det_resp.json(content_type=None)
+                                    sinfo = det_data.get(pid, {})
+                                    enc_url = sinfo.get("encrypted_media_url")
+                                    if enc_url:
+                                        has_320 = str(sinfo.get("320kbps", "")).lower() == "true"
+                                        dec_stream = cls._decrypt_saavn_url(enc_url, has_320kbps=has_320)
+                                        if dec_stream:
+                                            title = clean_track_title(sinfo.get("song") or cand.get("title") or query)
+                                            author = sinfo.get("primary_artists") or cand.get("description") or "Official Artist"
+                                            raw_image = sinfo.get("image") or cand.get("image") or ""
+                                            thumbnail = (
+                                                raw_image.replace("150x150", "500x500").replace("50x50", "500x500")
+                                                if raw_image
+                                                else "https://cdn.discordapp.com/embed/avatars/0.png"
+                                            )
+                                            duration = int(sinfo.get("duration") or 0)
+                                            webpage = sinfo.get("perma_url") or cand.get("url") or "https://www.jiosaavn.com"
 
-                            scored_res.sort(key=lambda x: x[0], reverse=True)
-                            has_user_keyword = any(kw in query.lower() for kw in UNWANTED_VERSION_KEYWORDS)
-
-                            min_sc = 0.0 if has_user_keyword else 30.0
-                            for sc, song in scored_res:
-                                if sc < min_sc:
-                                    continue
-                                trk = cls._build_saavn_track(song, requester, is_autoplay, query)
-                                if trk:
-                                    return trk
+                                            return Track(
+                                                title=title,
+                                                author=author,
+                                                url=webpage,
+                                                stream_url=dec_stream,
+                                                duration=duration,
+                                                thumbnail=thumbnail,
+                                                requester=requester,
+                                                is_autoplay=is_autoplay,
+                                            )
         except Exception as e:
             logger.debug(f"JioSaavn search notice for '{query}': {e}")
 
